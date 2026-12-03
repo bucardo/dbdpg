@@ -937,7 +937,7 @@ pg_cancel(dbh)
 
 #ifdef DBIcf_Async
 void
-async_read_ready(dbh)
+_async_read_ready(dbh)
     SV *dbh
     CODE:
         D_imp_dbh(dbh);
@@ -968,7 +968,7 @@ async_read_ready(dbh)
         }
 
 void
-async_write_ready(dbh)
+_async_write_ready(dbh)
     SV *dbh
     CODE:
         D_imp_dbh(dbh);
@@ -1036,7 +1036,7 @@ pg_result(sth)
 
 #ifdef DBIcf_Async
 void
-async_read_ready(sth)
+_async_read_ready(sth)
     SV *sth
     CODE:
         D_imp_sth(sth);
@@ -1066,7 +1066,7 @@ async_read_ready(sth)
         }
 
 void
-async_write_ready(sth)
+_async_write_ready(sth)
     SV *sth
     CODE:
         D_imp_sth(sth);

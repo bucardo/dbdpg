@@ -48,13 +48,13 @@ is($watcher_events[0][1], $dbh->{pg_socket}, 'Watcher fd matches pg_socket');
 
 my $ready_rv;
 for (1 .. 100) {
-    $ready_rv = $sth->async_read_ready();
+    $ready_rv = $sth->_async_read_ready();
     last if !defined($ready_rv) || $ready_rv;
     sleep(0.01);
 }
 
-is($ready_rv, 1, 'async_read_ready returns row count once query completes');
-ok(!$sth->{AsyncWantRead}, 'AsyncWantRead cleared after async_read_ready completes');
+is($ready_rv, 1, '_async_read_ready returns row count once query completes');
+ok(!$sth->{AsyncWantRead}, 'AsyncWantRead cleared after _async_read_ready completes');
 
 my $row = $sth->fetch_async_row();
 is_deeply($row, [42], 'fetch_async_row returns expected row');
