@@ -930,6 +930,15 @@ int dbd_db_disconnect (SV * dbh, imp_dbh_t * imp_dbh)
     DBIc_ACTIVE_off(imp_dbh);
 
     if (NULL != imp_dbh->conn) {
+#ifdef DBIcf_Async
+        if (DBIc_ASYNC_WANT_READ(imp_dbh) || DBIc_ASYNC_WANT_WRITE(imp_dbh)) {
+            int sock_fd = PQsocket(imp_dbh->conn);
+            DBIh_ASYNC_CLEAR_WANT(imp_dbh);
+            if (sock_fd >= 0) {
+                DBIh_ASYNC_NOTIFY_WATCHER(dbh, imp_dbh, sock_fd, "on_remove", NULL);
+            }
+        }
+#endif
         /* Attempt a rollback */
         if (0 != dbd_db_rollback(dbh, imp_dbh) && TRACE5_slow)
             TRC(DBILOGFP, "%sdbd_db_disconnect: AutoCommit=off -> rollback\n", THEADER_slow);
@@ -3455,6 +3464,9 @@ long dbd_st_execute (SV * sth, imp_sth_t * imp_sth)
     strbuf_t     *statement = NULL;
     long          ret = -1;
     PQExecType    pqtype;
+#ifdef DBIcf_Async
+    int           dbi_async_active = 0;
+#endif
 
     if (TSTART_slow) TRC(DBILOGFP, "%sBegin dbd_st_execute\n", THEADER_slow);
 
@@ -3466,6 +3478,13 @@ long dbd_st_execute (SV * sth, imp_sth_t * imp_sth)
     /* Abort if we are in the middle of a copy */
     if (imp_dbh->copystate!=0)
         croak("Must call pg_endcopy before issuing more commands");
+
+#ifdef DBIcf_Async
+    dbi_async_active = DBIc_ASYNC(imp_sth) ? 1 : 0;
+    if (dbi_async_active) {
+        imp_sth->async_flag |= PG_ASYNC;
+    }
+#endif
 
     /* Ensure that all the placeholders have been bound */
     if (!imp_sth->all_bound && imp_sth->numphs!=0) {
@@ -3883,6 +3902,19 @@ long dbd_st_execute (SV * sth, imp_sth_t * imp_sth)
         if (!imp_sth->async_status) imp_sth->async_status = STH_ASYNC;
         imp_dbh->async_sth = imp_sth;
         imp_dbh->async_status = DBH_ASYNC;
+#ifdef DBIcf_Async
+        if (dbi_async_active) {
+            int flush_ret = PQflush(imp_dbh->conn);
+            DBIc_ASYNC_WANT_READ_on(imp_sth);
+            DBIc_ASYNC_WANT_READ_on(imp_dbh);
+            if (flush_ret == 1) {
+                DBIc_ASYNC_WANT_WRITE_on(imp_sth);
+                DBIc_ASYNC_WANT_WRITE_on(imp_dbh);
+            }
+            /* Signal would-block via AsyncWantRead/AsyncWantWrite only (do not overload $h->err) */
+            DBIh_ASYNC_NOTIFY_WATCHER(sth, imp_sth, PQsocket(imp_dbh->conn), "on_add", flush_ret == 1 ? "rw" : "r");
+        }
+#endif
         if (TEND_slow) TRC(DBILOGFP, "%sEnd dbd_st_execute (async)\n", THEADER_slow);
         return 0;
     }
@@ -4178,6 +4210,18 @@ int dbd_st_finish (SV * sth, imp_sth_t * imp_sth)
         imp_dbh->async_sth = NULL;
         imp_dbh->async_status = DBH_NO_ASYNC;
     }
+
+#ifdef DBIcf_Async
+    if (DBIc_ASYNC_WANT_READ(imp_sth) || DBIc_ASYNC_WANT_WRITE(imp_sth)
+        || DBIc_ASYNC_WANT_READ(imp_dbh) || DBIc_ASYNC_WANT_WRITE(imp_dbh)) {
+        int sock_fd = (NULL != imp_dbh->conn) ? PQsocket(imp_dbh->conn) : -1;
+        DBIh_ASYNC_CLEAR_WANT(imp_sth);
+        DBIh_ASYNC_CLEAR_WANT(imp_dbh);
+        if (sock_fd >= 0) {
+            DBIh_ASYNC_NOTIFY_WATCHER(sth, imp_sth, sock_fd, "on_remove", NULL);
+        }
+    }
+#endif
 
     DBIc_ACTIVE_off(imp_sth);
     if (TEND_slow) TRC(DBILOGFP, "%sEnd dbd_st_finish\n", THEADER_slow);
@@ -6389,5 +6433,33 @@ typedef enum
 } ExecStatusType;
 
 */
+
+#ifdef DBIcf_Async
+int pg_db_async_write_ready (SV *h, imp_dbh_t *imp_dbh)
+{
+    dTHX;
+    int flush_ret;
+
+    if (!imp_dbh || !imp_dbh->conn)
+        return -1;
+
+    flush_ret = PQflush(imp_dbh->conn);
+    if (flush_ret == 0) {
+        DBIc_ASYNC_WANT_WRITE_off(imp_dbh);
+        if (imp_dbh->async_sth)
+            DBIc_ASYNC_WANT_WRITE_off(imp_dbh->async_sth);
+        return 1;
+    }
+    if (flush_ret == 1) {
+        return 0;
+    }
+
+    DBIc_ASYNC_WANT_WRITE_off(imp_dbh);
+    if (imp_dbh->async_sth)
+        DBIc_ASYNC_WANT_WRITE_off(imp_dbh->async_sth);
+    pg_error(aTHX_ h, PGRES_FATAL_ERROR, PQerrorMessage(imp_dbh->conn));
+    return -1;
+}
+#endif
 
 /* end of dbdimp.c */

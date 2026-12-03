@@ -309,5 +309,9 @@ SV * pg_upgraded_sv(pTHX_ SV *input);
 
 SV * pg_downgraded_sv(pTHX_ SV *input);
 
+#ifdef DBIcf_Async
+int pg_db_async_write_ready (SV *h, imp_dbh_t *imp_dbh);
+#endif
+
 
 /* end of dbdimp.h */
