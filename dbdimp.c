@@ -930,6 +930,15 @@ int dbd_db_disconnect (SV * dbh, imp_dbh_t * imp_dbh)
     DBIc_ACTIVE_off(imp_dbh);
 
     if (NULL != imp_dbh->conn) {
+#ifdef DBIcf_Async
+        if (DBIc_ASYNC_WANT_READ(imp_dbh) || DBIc_ASYNC_WANT_WRITE(imp_dbh)) {
+            int sock_fd = PQsocket(imp_dbh->conn);
+            DBIh_ASYNC_CLEAR_WANT(imp_dbh);
+            if (sock_fd >= 0) {
+                DBIh_ASYNC_NOTIFY_WATCHER(dbh, imp_dbh, sock_fd, "on_remove", NULL);
+            }
+        }
+#endif
         /* Attempt a rollback */
         if (0 != dbd_db_rollback(dbh, imp_dbh) && TRACE5_slow)
             TRC(DBILOGFP, "%sdbd_db_disconnect: AutoCommit=off -> rollback\n", THEADER_slow);
@@ -4202,6 +4211,18 @@ int dbd_st_finish (SV * sth, imp_sth_t * imp_sth)
         imp_dbh->async_sth = NULL;
         imp_dbh->async_status = DBH_NO_ASYNC;
     }
+
+#ifdef DBIcf_Async
+    if (DBIc_ASYNC_WANT_READ(imp_sth) || DBIc_ASYNC_WANT_WRITE(imp_sth)
+        || DBIc_ASYNC_WANT_READ(imp_dbh) || DBIc_ASYNC_WANT_WRITE(imp_dbh)) {
+        int sock_fd = (NULL != imp_dbh->conn) ? PQsocket(imp_dbh->conn) : -1;
+        DBIh_ASYNC_CLEAR_WANT(imp_sth);
+        DBIh_ASYNC_CLEAR_WANT(imp_dbh);
+        if (sock_fd >= 0) {
+            DBIh_ASYNC_NOTIFY_WATCHER(sth, imp_sth, sock_fd, "on_remove", NULL);
+        }
+    }
+#endif
 
     DBIc_ACTIVE_off(imp_sth);
     if (TEND_slow) TRC(DBILOGFP, "%sEnd dbd_st_finish\n", THEADER_slow);
