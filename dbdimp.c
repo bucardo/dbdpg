@@ -3911,8 +3911,7 @@ long dbd_st_execute (SV * sth, imp_sth_t * imp_sth)
                 DBIc_ASYNC_WANT_WRITE_on(imp_sth);
                 DBIc_ASYNC_WANT_WRITE_on(imp_dbh);
             }
-            DBIh_ASYNC_SET_WOULDBLOCK(sth, imp_sth);
-            strncpy(imp_dbh->sqlstate, "HYAS0", 5);
+            /* Signal would-block via AsyncWantRead/AsyncWantWrite only (do not overload $h->err) */
             DBIh_ASYNC_NOTIFY_WATCHER(sth, imp_sth, PQsocket(imp_dbh->conn), "on_add", flush_ret == 1 ? "rw" : "r");
         }
 #endif

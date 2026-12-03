@@ -39,8 +39,8 @@ is($sth->{Async}, 1, 'Prepared sth inherits Async => 1 from dbh');
 
 my $rv = $sth->execute();
 is($rv, '0E0', 'Async execute returns 0E0 immediately');
-ok(DBI::is_wouldblock($sth->err), 'Async execute sets DBI_ASYNC_WOULDBLOCK on sth->err');
-is($sth->state, 'HYAS0', 'Async execute sets SQLSTATE HYAS0');
+ok(DBI::is_wouldblock($sth), 'Async execute reports DBI::is_wouldblock($sth)');
+is($sth->err, undef, 'Async execute does not overload sth->err');
 is($sth->{AsyncWantRead}, 1, 'AsyncWantRead is set after async execute');
 is(scalar @watcher_events, 1, 'AsyncWatcher on_add fired once');
 is($watcher_events[0][0], 'add', 'First watcher event is add');
