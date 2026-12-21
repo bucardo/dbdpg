@@ -282,38 +282,31 @@ SKIP: {
     ok (ref $ldbh, $t);
 }
 
-SKIP: {
+($fh,$filename) = File::Temp::tempfile('dbdpg_test_XXXXXX', SUFFIX => '.tst', UNLINK => 0);
+my ($flag, $info, $expected, $SQL);
 
-    eval { require File::Temp; };
-    if ($@) {
-        skip ('Must have File::Temp to test trace flags', 8);
-    }
+$t=q{Database handle method trace() works as expected with 'SQL' setting};
+$flag = $dbh->parse_trace_flags('SQL');
+$dbh->trace($flag, $filename);
+$SQL = q{SELECT 'dbdpg_flag_testing'};
+$dbh->do($SQL);
+$dbh->commit();
+$dbh->trace(0);
+seek $fh,0,0;
+{ local $/; ($info = <$fh>) =~ s/\r//go; }
+$expected = qq{begin;\n\n$SQL;\n\ncommit;\n\n};
+is ($info, $expected, $t);
 
-   ($fh,$filename) = File::Temp::tempfile('dbdpg_test_XXXXXX', SUFFIX => '.tst', UNLINK => 0);
-    my ($flag, $info, $expected, $SQL);
-
-    $t=q{Database handle method trace() works as expected with 'SQL' setting};
-    $flag = $dbh->parse_trace_flags('SQL');
-    $dbh->trace($flag, $filename);
-    $SQL = q{SELECT 'dbdpg_flag_testing'};
-    $dbh->do($SQL);
-    $dbh->commit();
-    $dbh->trace(0);
-    seek $fh,0,0;
-    { local $/; ($info = <$fh>) =~ s/\r//go; }
-    $expected = qq{begin;\n\n$SQL;\n\ncommit;\n\n};
-    is ($info, $expected, $t);
-
-    $t=q{Database handle method trace() works as expected with 'pglibpq' setting};
-    seek $fh, 0, 0;
-    truncate $fh, tell($fh);
-    $dbh->trace($dbh->parse_trace_flag('pglibpq'), $filename);
-    $dbh->do($SQL);
-    $dbh->commit();
-    $dbh->trace(0);
-    seek $fh,0,0;
-    { local $/; ($info = <$fh>) =~ s/\r//go; }
-    $expected = q{PQclear
+$t=q{Database handle method trace() works as expected with 'pglibpq' setting};
+seek $fh, 0, 0;
+truncate $fh, tell($fh);
+$dbh->trace($dbh->parse_trace_flag('pglibpq'), $filename);
+$dbh->do($SQL);
+$dbh->commit();
+$dbh->trace(0);
+seek $fh,0,0;
+{ local $/; ($info = <$fh>) =~ s/\r//go; }
+$expected = q{PQclear
 PQexec
 PQresultStatus
 PQresultErrorField
@@ -330,18 +323,18 @@ PQresultStatus
 PQresultErrorField
 };
 
-    is ($info, $expected, $t);
+is ($info, $expected, $t);
 
-    $t=q{Database handle method trace() works as expected with 'pgstart' setting};
-    seek $fh, 0, 0;
-    truncate $fh, tell($fh);
-    $dbh->trace($dbh->parse_trace_flags('pgstart'), $filename);
-    $dbh->do($SQL);
-    $dbh->commit();
-    $dbh->trace(0);
-    seek $fh,0,0;
-    { local $/; ($info = <$fh>) =~ s/\r//go; }
-    $expected = q{Begin pg_quickexec (query: SELECT 'dbdpg_flag_testing' async: 0 async_status: 0)
+$t=q{Database handle method trace() works as expected with 'pgstart' setting};
+seek $fh, 0, 0;
+truncate $fh, tell($fh);
+$dbh->trace($dbh->parse_trace_flags('pgstart'), $filename);
+$dbh->do($SQL);
+$dbh->commit();
+$dbh->trace(0);
+seek $fh,0,0;
+{ local $/; ($info = <$fh>) =~ s/\r//go; }
+$expected = q{Begin pg_quickexec (query: SELECT 'dbdpg_flag_testing' async: 0 async_status: 0)
 Begin run_sql (sql: begin)
 Begin set_sqlstate
 Begin set_sqlstate
@@ -351,18 +344,18 @@ Begin PGTransactionStatusType
 Begin run_sql (sql: commit)
 Begin set_sqlstate
 };
-    is ($info, $expected, $t);
+is ($info, $expected, $t);
 
-    $t=q{Database handle method trace() works as expected with 'pgstart|pgprefix' setting};
-    seek $fh, 0, 0;
-    truncate $fh, tell($fh);
-    $dbh->trace($dbh->parse_trace_flags('pgstart|pgprefix'), $filename);
-    $dbh->do($SQL);
-    $dbh->commit();
-    $dbh->trace(0);
-    seek $fh,0,0;
-    { local $/; ($info = <$fh>) =~ s/\r//go; }
-    $expected = q{dbdpg: Begin pg_quickexec (query: SELECT 'dbdpg_flag_testing' async: 0 async_status: 0)
+$t=q{Database handle method trace() works as expected with 'pgstart|pgprefix' setting};
+seek $fh, 0, 0;
+truncate $fh, tell($fh);
+$dbh->trace($dbh->parse_trace_flags('pgstart|pgprefix'), $filename);
+$dbh->do($SQL);
+$dbh->commit();
+$dbh->trace(0);
+seek $fh,0,0;
+{ local $/; ($info = <$fh>) =~ s/\r//go; }
+$expected = q{dbdpg: Begin pg_quickexec (query: SELECT 'dbdpg_flag_testing' async: 0 async_status: 0)
 dbdpg: Begin run_sql (sql: begin)
 dbdpg: Begin set_sqlstate
 dbdpg: Begin set_sqlstate
@@ -372,18 +365,18 @@ dbdpg: Begin PGTransactionStatusType
 dbdpg: Begin run_sql (sql: commit)
 dbdpg: Begin set_sqlstate
 };
-    is ($info, $expected, $t);
+is ($info, $expected, $t);
 
-    $t=q{Database handle method trace() works as expected with 'pgend' setting};
-    seek $fh, 0, 0;
-    truncate $fh, tell($fh);
-    $dbh->trace($dbh->parse_trace_flags('pgend'), $filename);
-    $dbh->do($SQL);
-    $dbh->commit();
-    $dbh->trace(0);
-    seek $fh,0,0;
-    { local $/; ($info = <$fh>) =~ s/\r//go; }
-    $expected = q{End set_sqlstate (status: 1)
+$t=q{Database handle method trace() works as expected with 'pgend' setting};
+seek $fh, 0, 0;
+truncate $fh, tell($fh);
+$dbh->trace($dbh->parse_trace_flags('pgend'), $filename);
+$dbh->do($SQL);
+$dbh->commit();
+$dbh->trace(0);
+seek $fh,0,0;
+{ local $/; ($info = <$fh>) =~ s/\r//go; }
+$expected = q{End set_sqlstate (status: 1)
 End run_sql
 End set_sqlstate (status: 2)
 End pg_quickexec (rows: 1, txn_status: 2)
@@ -391,73 +384,70 @@ End set_sqlstate (status: 1)
 End run_sql
 End pg_db_rollback_commit (result: 1)
 };
-    is ($info, $expected, $t);
+is ($info, $expected, $t);
 
-    $t=q{Database handle method trace() works as expected with 'pglogin' setting (no logins)};
-    seek $fh, 0, 0;
-    truncate $fh, tell($fh);
-    $dbh->trace($dbh->parse_trace_flags('pglogin'), $filename);
-    $dbh->do($SQL);
-    $dbh->commit();
-    $dbh->trace(0);
-    seek $fh,0,0;
-    { local $/; $info = <$fh>; }
-    $expected = undef;
-    is ($info, $expected, $t);
+$t=q{Database handle method trace() works as expected with 'pglogin' setting (no logins)};
+seek $fh, 0, 0;
+truncate $fh, tell($fh);
+$dbh->trace($dbh->parse_trace_flags('pglogin'), $filename);
+$dbh->do($SQL);
+$dbh->commit();
+$dbh->trace(0);
+seek $fh,0,0;
+{ local $/; $info = <$fh>; }
+$expected = undef;
+is ($info, $expected, $t);
 
-    $t=q{Database handle method trace() works as expected with 'pglogin' setting};
-    $dbh->disconnect();
-    my $flagval = DBD::Pg->parse_trace_flag('pglogin');
-    seek $fh, 0, 0;
-    truncate $fh, tell($fh);
-    DBI->trace($flagval, $filename);
-    $dbh = connect_database({nosetup => 1});
-    $dbh->do($SQL);
-    $dbh->disconnect();
-    $dbh = connect_database({nosetup => 1});
-    $dbh->disconnect();
-    DBI->trace(0);
-    seek $fh,0,0;
-    { local $/; ($info = <$fh>) =~ s/\r//go; }
-    $expected = q{Login connection string:
+$t=q{Database handle method trace() works as expected with 'pglogin' setting};
+$dbh->disconnect();
+my $flagval = DBD::Pg->parse_trace_flag('pglogin');
+seek $fh, 0, 0;
+truncate $fh, tell($fh);
+DBI->trace($flagval, $filename);
+$dbh = connect_database({nosetup => 1});
+$dbh->do($SQL);
+$dbh->disconnect();
+$dbh = connect_database({nosetup => 1});
+$dbh->disconnect();
+DBI->trace(0);
+seek $fh,0,0;
+{ local $/; ($info = <$fh>) =~ s/\r//go; }
+$expected = q{Login connection string:
 Connection complete
 Disconnection complete
 };
-    $info =~ s/(Login connection string:).+/$1/g;
-    is ($info, "$expected$expected", $t);
+$info =~ s/(Login connection string:).+/$1/g;
+is ($info, "$expected$expected", $t);
 
-    $t=q{Database handle method trace() works as expected with 'pgprefix|pgstart' plus 'pglogin' setting};
-    seek $fh, 0, 0;
-    truncate $fh, tell($fh);
-    DBI->trace($flagval, $filename);
-    $dbh = connect_database({nosetup => 1});
-    $dbh->do($SQL);
-    $flagval += $dbh->parse_trace_flags('pgprefix|pgstart');
-    $dbh->trace($flagval);
-    $dbh->do($SQL);
-    $dbh->trace(0);
-    $dbh->rollback();
-    seek $fh,0,0;
-    { local $/; ($info = <$fh>) =~ s/\r//go; }
-    $expected = q{Login connection string:
+$t=q{Database handle method trace() works as expected with 'pgprefix|pgstart' plus 'pglogin' setting};
+seek $fh, 0, 0;
+truncate $fh, tell($fh);
+DBI->trace($flagval, $filename);
+$dbh = connect_database({nosetup => 1});
+$dbh->do($SQL);
+$flagval += $dbh->parse_trace_flags('pgprefix|pgstart');
+$dbh->trace($flagval);
+$dbh->do($SQL);
+$dbh->trace(0);
+$dbh->rollback();
+seek $fh,0,0;
+{ local $/; ($info = <$fh>) =~ s/\r//go; }
+$expected = q{Login connection string:
 Connection complete
 dbdpg: Begin pg_quickexec (query: SELECT 'dbdpg_flag_testing' async: 0 async_status: 0)
 dbdpg: Begin set_sqlstate
 };
-    $info =~ s/(Login connection string:).+/$1/g;
-    is ($info, "$expected", $t);
+$info =~ s/(Login connection string:).+/$1/g;
+is ($info, "$expected", $t);
 
-    $^O =~ /Win32/ and sleep 1;
-    unlink $filename;
-
-} ## end trace flag testing using File::Temp
-
+$^O =~ /Win32/ and sleep 1;
+unlink $filename;
 
 #
 # Test of the "data_sources" method
 #
 
-my $expected = qr{\bdbi:Pg:dbname=template0\b};
+$expected = qr{\bdbi:Pg:dbname=template0\b};
 my $expected_port = qr{\bdbi:Pg:dbname=template0;port=1234(?:$| )};
 my $expected_hostport = qr{\bdbi:Pg:dbname=template0;host=foo;port=1234(?:$| )};
 my @sources;
@@ -661,7 +651,7 @@ $sth->bind_param(1, undef, $stt[0]); ## 4
 $sth->bind_param(2, undef, $stt[1]); ## 1 aka SQL_CHAR
 $sth->execute(2, '0301');
 
-my $SQL = 'SELECT char4 FROM tt';
+$SQL = 'SELECT char4 FROM tt';
 $result = $dbh->selectall_arrayref($SQL)->[0][0];
 
 $t = q{Statement handle method bind_param() with type 1 yields a correct bpchar value};

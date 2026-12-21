@@ -2345,96 +2345,90 @@ SKIP: { ## skip1
 
     $superuser or skip ('Cannot run largeobject tests unless run as Postgres superuser', 38);
 
+    $t='Database handle method pg_lo_import() works';
+    my ($fh,$filename) = File::Temp::tmpnam();
+    print {$fh} "abc\ndef";
+    close $fh or warn 'Failed to close temporary file';
+    $handle = $dbh->pg_lo_import($filename);
+    my $objid = $handle;
+    ok ($handle, $t);
+
+    $t='Database handle method pg_lo_import() inserts correct data';
+    $SQL = "SELECT data FROM pg_largeobject where loid = $handle";
+    $info = $dbh->selectall_arrayref($SQL)->[0][0];
+    is_deeply ($info, "abc\ndef", $t);
+    $dbh->commit();
+
   SKIP: { ## skip2
 
-        eval {
-            require File::Temp;
-        };
-        $@ and skip ('Must have File::Temp to test pg_lo_import* and pg_lo_export', 13);
+      if ($pglibversion < 80400) {
+          skip ('Cannot test pg_lo_import_with_oid unless compiled against 8.4 or better server', 5);
+      }
+      if ($pgversion < 80100) {
+          skip ('Cannot test pg_lo_import_with_oid against old versions of Postgres', 5);
+      }
 
-        $t='Database handle method pg_lo_import() works';
-        my ($fh,$filename) = File::Temp::tmpnam();
-        print {$fh} "abc\ndef";
-        close $fh or warn 'Failed to close temporary file';
-        $handle = $dbh->pg_lo_import($filename);
-        my $objid = $handle;
-        ok ($handle, $t);
+      $t='Database handle method pg_lo_import_with_oid() works with high number';
+      my $highnumber = 345167;
+      $dbh->pg_lo_unlink($highnumber);
+      $dbh->commit();
+      my $thandle;
 
-        $t='Database handle method pg_lo_import() inserts correct data';
-        $SQL = "SELECT data FROM pg_largeobject where loid = $handle";
+    SKIP: { ## skip3
+
+        skip ('Known bug: pg_log_import_with_oid throws an error. See RT #90448', 3);
+
+        $thandle = $dbh->pg_lo_import_with_oid($filename, $highnumber);
+        is ($thandle, $highnumber, $t);
+        ok ($thandle, $t);
+
+        $t='Database handle method pg_lo_import_with_oid() inserts correct data';
+        $SQL = "SELECT data FROM pg_largeobject where loid = $thandle";
         $info = $dbh->selectall_arrayref($SQL)->[0][0];
         is_deeply ($info, "abc\ndef", $t);
-        $dbh->commit();
 
-      SKIP: { ## skip3
-            if ($pglibversion < 80400) {
-                skip ('Cannot test pg_lo_import_with_oid unless compiled against 8.4 or better server', 5);
-            }
-            if ($pgversion < 80100) {
-                skip ('Cannot test pg_lo_import_with_oid against old versions of Postgres', 5);
-            }
+      } ## end skip3
 
-            $t='Database handle method pg_lo_import_with_oid() works with high number';
-            my $highnumber = 345167;
-            $dbh->pg_lo_unlink($highnumber);
-            $dbh->commit();
-            my $thandle;
-          SKIP: { ## skip4
+      $t='Database handle method pg_lo_import_with_oid() fails when given already used number';
+      eval {
+          $thandle = $dbh->pg_lo_import_with_oid($filename, $objid);
+      };
+      is ($thandle, undef, $t);
+      $dbh->rollback();
 
-                skip ('Known bug: pg_log_import_with_oid throws an error. See RT #90448', 3);
-
-                $thandle = $dbh->pg_lo_import_with_oid($filename, $highnumber);
-                is ($thandle, $highnumber, $t);
-                ok ($thandle, $t);
-
-                $t='Database handle method pg_lo_import_with_oid() inserts correct data';
-                $SQL = "SELECT data FROM pg_largeobject where loid = $thandle";
-                $info = $dbh->selectall_arrayref($SQL)->[0][0];
-                is_deeply ($info, "abc\ndef", $t);
-            } ## end skip4
-
-            $t='Database handle method pg_lo_import_with_oid() fails when given already used number';
-            eval {
-                $thandle = $dbh->pg_lo_import_with_oid($filename, $objid);
-            };
-            is ($thandle, undef, $t);
-            $dbh->rollback();
-
-            $t='Database handle method pg_lo_import_with_oid() falls back to lo_import when number is 0';
-            eval {
-                $thandle = $dbh->pg_lo_import_with_oid($filename, 0);
-            };
-            ok ($thandle, $t);
-            $dbh->rollback();
-
-        } ## end skip3
-
-        unlink $filename;
-
-        $t='Database handle method pg_lo_open() works after "pg_lo_insert"';
-        $handle = $dbh->pg_lo_open($handle, $R);
-        like ($handle, qr/^[0-9]+$/o, $t);
-
-        $t='Database handle method pg_lo_read() returns correct data after "pg_lo_import"';
-        $data = '';
-        $result = $dbh->pg_lo_read($handle, $data, 100);
-        is ($result, 7, $t);
-        is ($data, "abc\ndef", $t);
-
-        $t='Database handle method pg_lo_export() works';
-        ($fh,$filename) = File::Temp::tmpnam();
-        $result = $dbh->pg_lo_export($objid, $filename);
-        ok (-e $filename, $t);
-        seek($fh,0,1);
-        seek($fh,0,0);
-        $result = read $fh, $data, 10;
-        is ($result, 7, $t);
-        is ($data, "abc\ndef", $t);
-        close $fh or warn 'Could not close tempfile';
-        unlink $filename;
-        $dbh->pg_lo_unlink($objid);
+      $t='Database handle method pg_lo_import_with_oid() falls back to lo_import when number is 0';
+      eval {
+          $thandle = $dbh->pg_lo_import_with_oid($filename, 0);
+      };
+      ok ($thandle, $t);
+      $dbh->rollback();
 
     } ## end skip2
+
+    unlink $filename;
+
+    $t='Database handle method pg_lo_open() works after "pg_lo_insert"';
+    $handle = $dbh->pg_lo_open($handle, $R);
+    like ($handle, qr/^[0-9]+$/o, $t);
+
+    $t='Database handle method pg_lo_read() returns correct data after "pg_lo_import"';
+    $data = '';
+    $result = $dbh->pg_lo_read($handle, $data, 100);
+    is ($result, 7, $t);
+    is ($data, "abc\ndef", $t);
+
+    $t='Database handle method pg_lo_export() works';
+    ($fh,$filename) = File::Temp::tmpnam();
+    $result = $dbh->pg_lo_export($objid, $filename);
+    ok (-e $filename, $t);
+    seek($fh,0,1);
+    seek($fh,0,0);
+    $result = read $fh, $data, 10;
+    is ($result, 7, $t);
+    is ($data, "abc\ndef", $t);
+    close $fh or warn 'Could not close tempfile';
+    unlink $filename;
+    $dbh->pg_lo_unlink($objid);
 
     ## Same pg_lo_* tests, but with AutoCommit on
 
@@ -2489,110 +2483,101 @@ SKIP: { ## skip1
     };
     like ($@, qr{pg_lo_unlink when AutoCommit is on}, $t);
 
-  SKIP: { ## skip5
+    $t='Database handle method pg_lo_import() works (AutoCommit on)';
+    ($fh,$filename) = File::Temp::tmpnam();
+    print {$fh} "abc\ndef";
+    close $fh or warn 'Failed to close temporary file';
+    $handle = $dbh->pg_lo_import($filename);
+    ok ($handle, $t);
 
-        eval {
-            require File::Temp;
-        };
-        $@ and skip ('Must have File::Temp to test pg_lo_import and pg_lo_export', 17);
+    $t='Database handle method pg_lo_import() inserts correct data (AutoCommit on, begin_work not called)';
+    $SQL = 'SELECT data FROM pg_largeobject where loid = ?';
+    $sth = $dbh->prepare($SQL);
+    $sth->execute($handle);
+    $info = $sth->fetchall_arrayref()->[0][0];
+    is_deeply ($info, "abc\ndef", $t);
 
-        $t='Database handle method pg_lo_import() works (AutoCommit on)';
-        my ($fh,$filename) = File::Temp::tmpnam();
-        print {$fh} "abc\ndef";
-        close $fh or warn 'Failed to close temporary file';
-        $handle = $dbh->pg_lo_import($filename);
-        ok ($handle, $t);
+    # cleanup last lo
+    $dbh->{AutoCommit} = 0;
+    $dbh->pg_lo_unlink($handle);
+    $dbh->{AutoCommit} = 1;
 
-        $t='Database handle method pg_lo_import() inserts correct data (AutoCommit on, begin_work not called)';
-        $SQL = 'SELECT data FROM pg_largeobject where loid = ?';
-        $sth = $dbh->prepare($SQL);
-        $sth->execute($handle);
-        $info = $sth->fetchall_arrayref()->[0][0];
-        is_deeply ($info, "abc\ndef", $t);
+    $t='Database handle method pg_lo_import() works (AutoCommit on, begin_work called, no command)';
+    $dbh->begin_work();
+    $handle = $dbh->pg_lo_import($filename);
+    ok ($handle, $t);
+    $sth->execute($handle);
+    $info = $sth->fetchall_arrayref()->[0][0];
+    is_deeply ($info, "abc\ndef", $t);
+    $dbh->rollback();
 
-        # cleanup last lo
-        $dbh->{AutoCommit} = 0;
-        $dbh->pg_lo_unlink($handle);
-        $dbh->{AutoCommit} = 1;
+    $t='Database handle method pg_lo_import() works (AutoCommit on, begin_work called, no command, rollback)';
+    $dbh->begin_work();
+    $handle = $dbh->pg_lo_import($filename);
+    ok ($handle, $t);
+    $dbh->rollback();
+    $sth->execute($handle);
+    $info = $sth->fetchall_arrayref()->[0][0];
+    is_deeply ($info, undef, $t);
 
-        $t='Database handle method pg_lo_import() works (AutoCommit on, begin_work called, no command)';
-        $dbh->begin_work();
-        $handle = $dbh->pg_lo_import($filename);
-        ok ($handle, $t);
-        $sth->execute($handle);
-        $info = $sth->fetchall_arrayref()->[0][0];
-        is_deeply ($info, "abc\ndef", $t);
-        $dbh->rollback();
+    $t='Database handle method pg_lo_import() works (AutoCommit on, begin_work called, second command)';
+    $dbh->begin_work();
+    $dbh->do('SELECT 123');
+    $handle = $dbh->pg_lo_import($filename);
+    ok ($handle, $t);
+    $sth->execute($handle);
+    $info = $sth->fetchall_arrayref()->[0][0];
+    is_deeply ($info, "abc\ndef", $t);
+    $dbh->rollback();
 
-        $t='Database handle method pg_lo_import() works (AutoCommit on, begin_work called, no command, rollback)';
-        $dbh->begin_work();
-        $handle = $dbh->pg_lo_import($filename);
-        ok ($handle, $t);
-        $dbh->rollback();
-        $sth->execute($handle);
-        $info = $sth->fetchall_arrayref()->[0][0];
-        is_deeply ($info, undef, $t);
+    $t='Database handle method pg_lo_import() works (AutoCommit on, begin_work called, second command, rollback)';
+    $dbh->begin_work();
+    $dbh->do('SELECT 123');
+    $handle = $dbh->pg_lo_import($filename);
+    ok ($handle, $t);
+    $dbh->rollback();
+    $sth->execute($handle);
+    $info = $sth->fetchall_arrayref()->[0][0];
+    is_deeply ($info, undef, $t);
 
-        $t='Database handle method pg_lo_import() works (AutoCommit on, begin_work called, second command)';
-        $dbh->begin_work();
-        $dbh->do('SELECT 123');
-        $handle = $dbh->pg_lo_import($filename);
-        ok ($handle, $t);
-        $sth->execute($handle);
-        $info = $sth->fetchall_arrayref()->[0][0];
-        is_deeply ($info, "abc\ndef", $t);
-        $dbh->rollback();
+    $t='Database handle method pg_lo_import() works (AutoCommit not on, no command)';
+    $dbh->{AutoCommit} = 0;
+    $dbh->commit();
+    $handle = $dbh->pg_lo_import($filename);
+    ok ($handle, $t);
+    $sth->execute($handle);
+    $info = $sth->fetchall_arrayref()->[0][0];
+    is_deeply ($info, "abc\ndef", $t);
 
-        $t='Database handle method pg_lo_import() works (AutoCommit on, begin_work called, second command, rollback)';
-        $dbh->begin_work();
-        $dbh->do('SELECT 123');
-        $handle = $dbh->pg_lo_import($filename);
-        ok ($handle, $t);
-        $dbh->rollback();
-        $sth->execute($handle);
-        $info = $sth->fetchall_arrayref()->[0][0];
-        is_deeply ($info, undef, $t);
+    $t='Database handle method pg_lo_import() works (AutoCommit not on, second command)';
+    $dbh->rollback();
+    $dbh->do('SELECT 123');
+    $handle = $dbh->pg_lo_import($filename);
+    ok ($handle, $t);
+    $sth->execute($handle);
+    $info = $sth->fetchall_arrayref()->[0][0];
+    is_deeply ($info, "abc\ndef", $t);
 
-        $t='Database handle method pg_lo_import() works (AutoCommit not on, no command)';
-        $dbh->{AutoCommit} = 0;
-        $dbh->commit();
-        $handle = $dbh->pg_lo_import($filename);
-        ok ($handle, $t);
-        $sth->execute($handle);
-        $info = $sth->fetchall_arrayref()->[0][0];
-        is_deeply ($info, "abc\ndef", $t);
+    unlink $filename;
+    $dbh->{AutoCommit} = 1;
 
-        $t='Database handle method pg_lo_import() works (AutoCommit not on, second command)';
-        $dbh->rollback();
-        $dbh->do('SELECT 123');
-        $handle = $dbh->pg_lo_import($filename);
-        ok ($handle, $t);
-        $sth->execute($handle);
-        $info = $sth->fetchall_arrayref()->[0][0];
-        is_deeply ($info, "abc\ndef", $t);
+    $objid = $handle;
+    $t='Database handle method pg_lo_export() works (AutoCommit on)';
+    ($fh,$filename) = File::Temp::tmpnam();
+    $result = $dbh->pg_lo_export($objid, $filename);
+    ok (-e $filename, $t);
+    seek($fh,0,1);
+    seek($fh,0,0);
+    $result = read $fh, $data, 10;
+    is ($result, 7, $t);
+    is ($data, "abc\ndef", $t);
+    close $fh or warn 'Could not close tempfile';
+    unlink $filename;
 
-        unlink $filename;
-        $dbh->{AutoCommit} = 1;
-
-        my $objid = $handle;
-        $t='Database handle method pg_lo_export() works (AutoCommit on)';
-        ($fh,$filename) = File::Temp::tmpnam();
-        $result = $dbh->pg_lo_export($objid, $filename);
-        ok (-e $filename, $t);
-        seek($fh,0,1);
-        seek($fh,0,0);
-        $result = read $fh, $data, 10;
-        is ($result, 7, $t);
-        is ($data, "abc\ndef", $t);
-        close $fh or warn 'Could not close tempfile';
-        unlink $filename;
-
-        # cleanup last lo
-        $dbh->{AutoCommit} = 0;
-        $dbh->pg_lo_unlink($handle);
-        $dbh->{AutoCommit} = 1;
-
-    } ## end skip5
+    # cleanup last lo
+    $dbh->{AutoCommit} = 0;
+    $dbh->pg_lo_unlink($handle);
+    $dbh->{AutoCommit} = 1;
 
     $dbh->{AutoCommit} = 0;
 
