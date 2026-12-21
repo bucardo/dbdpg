@@ -6123,6 +6123,12 @@ static int handle_old_async(pTHX_ SV * handle, imp_dbh_t * imp_dbh, const int as
 
                 imp_sth_t *orig_sth = async_sth;
 
+                /* Do not leave last_result pointing at the result we are about to free */
+                if (orig_sth->result == imp_dbh->last_result) {
+                   imp_dbh->last_result = NULL;
+                   imp_dbh->result_shared = DBDPG_FALSE;
+                }
+
                 CLEAR_STH_RESULT(orig_sth);
 
                 orig_sth->result = result;
@@ -6157,6 +6163,12 @@ static int handle_old_async(pTHX_ SV * handle, imp_dbh_t * imp_dbh, const int as
                      PGRES_TUPLES_OK != status) {
 
                 imp_sth_t *orig_sth = async_sth;
+
+                /* Do not leave last_result pointing at the result we are about to free */
+                if (orig_sth->result == imp_dbh->last_result) {
+                   imp_dbh->last_result = NULL;
+                   imp_dbh->result_shared = DBDPG_FALSE;
+                }
 
                 CLEAR_STH_RESULT(orig_sth);
 
