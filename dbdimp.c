@@ -5837,10 +5837,11 @@ long pg_db_result (SV *h, imp_dbh_t *imp_dbh)
         else if (NULL == imp_sth && NULL != imp_dbh->async_sth) {
             CLEAR_LAST_RESULT(imp_dbh);
 
-            /* If the above wasn't the async handle's result, free that too */
-            if (imp_dbh->async_sth->result != imp_dbh->last_result) {
-                CLEAR_STH_RESULT(imp_dbh->async_sth);
-            }
+            /* The async statement owns its old result, so always free it
+               here. CLEAR_LAST_RESULT above will not have done so: it skips
+               shared results, which is what last_result is when it points at
+               this statement's result. */
+            CLEAR_STH_RESULT(imp_dbh->async_sth);
 
             imp_dbh->last_result = imp_dbh->async_sth->result = result;
             imp_dbh->result_shared = DBDPG_TRUE;
