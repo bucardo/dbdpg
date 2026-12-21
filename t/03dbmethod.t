@@ -30,7 +30,7 @@ my $dbh = connect_database();
 if (! $dbh) {
     plan skip_all => 'Connection to database failed, cannot continue testing';
 }
-plan tests => 706;
+plan tests => 452;
 
 my $superuser = is_super();
 
@@ -2002,13 +2002,15 @@ like ($@, qr{quote_integer: invalid input}, $t);
 
 ## Test bytea quoting
 my $scs = $dbh->{pg_standard_conforming_strings};
-for my $byteval (1 .. 255) {
-    my $byte = chr($byteval);
+my $bytea_ok = 0;
+my $bytea_notok = 0;
+for my $byte_val (1 .. 255) {
+    my $byte = chr($byte_val);
     $result = $dbh->quote($byte, { pg_type => PG_BYTEA });
-    if ($byteval < 32 or $byteval >= 127) {
+    if ($byte_val < 32 or $byte_val >= 127) {
         $expected = $scs
-            ? sprintf q{E'\\\\%03o'}, $byteval
-                : sprintf q{'\\\\%03o'}, $byteval;
+            ? sprintf q{E'\\\\%03o'}, $byte_val
+                : sprintf q{'\\\\%03o'}, $byte_val;
     }
     else {
         $expected = $scs
@@ -2021,9 +2023,18 @@ for my $byteval (1 .. 255) {
     elsif ($byte eq q{'}) {
         $expected = $scs ? q{E''''} : q{''''};
     }
-    $t = qq{Byte value $byteval quotes to $expected};
-    is ($result, $expected, $t);
+
+    if ($result eq $expected) {
+        $bytea_ok++;
+    }
+    else {
+        diag "Database handle method quote() failed to quote $byte_val as $expected\n";
+        $bytea_notok++;
+    }
 }
+
+$t = qq{Database handle method quote() bytea tests: $bytea_ok good, $bytea_notok bad};
+$bytea_notok ? fail ($t) : pass ($t);
 
 ## Various backslash tests
 $t='Database handle method quote() works properly with backslashes';
