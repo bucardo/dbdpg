@@ -26,7 +26,7 @@ if (! $dbh_noerr) {
 $dbh_noerr->{RaiseError} = 0;
 $dbh_noerr->{PrintError} = 0;
 
-plan tests => 127;
+plan tests => 135;
 
 isnt ($dbh, undef, 'Connect to database for async testing');
 
@@ -715,6 +715,73 @@ like ($@, qr{No async|async query}, 'pg_ready fails after COPY TO STDOUT complet
 
 eval { $dbh->do('SELECT 1'); };
 is ($@, q{}, 'Normal synchronous query works after async COPY TO STDOUT finished');
+
+## GitHub issue #227: $dbh->pg_result() must free the PGresult it replaces.
+## Count PQclear() calls via the libpq trace flag and compare against the same
+## work done via $sth->pg_result(), which should always free the old result.
+SKIP: {
+
+    ## Reference: https://metacpan.org/pod/File::Temp
+    my ($tracefh, $tracefile) = File::Temp::tempfile('dbdpg_test_XXXXXX', SUFFIX => '.tst', UNLINK => 1);
+
+    my $cycles = 5;
+    my $lastrow;
+
+    ## Run one statement handle through some async cycles and return how many times PQclear was called.
+    my $count_pqclear = sub {
+        my ($asth, $use_dbh) = @_;
+
+        my $one_cycle = sub {
+            $asth->execute();
+            $use_dbh ? $dbh->pg_result() : $asth->pg_result();
+            $lastrow = $asth->fetchall_arrayref()->[0][0];
+            $asth->finish();
+        };
+
+        ## The first cycle has no earlier result to free, so leave it out of the count.
+        $one_cycle->();
+
+        seek $tracefh, 0, 0;
+        truncate $tracefh, 0;
+        ## Tracing is per handle, and both handles are utilized.
+        $_->trace($dbh->parse_trace_flag('pglibpq'), $tracefile) for ($dbh, $asth);
+        $one_cycle->() for (1..$cycles);
+        $_->trace(0) for ($dbh, $asth);
+        seek $tracefh, 0, 0;
+        return scalar grep { /^PQclear/ } <$tracefh>;
+    };
+
+    my @sth_tests = (
+        ['single statement',    'SELECT 2270',                           2270, 1],
+        ['multiple statements', 'SELECT 2271; SELECT 2272; SELECT 2273', 2273, 3],
+    );
+    for my $test (@sth_tests) {
+        my ($name, $test_sql, $expected_row, $results_per_cycle) = @$test;
+
+        ## Separate handles, each one only ever uses a single pg_result.
+        my $sth_for_sth_result = $dbh->prepare($test_sql, {pg_async => PG_ASYNC});
+        my $sth_for_dbh_result = $dbh->prepare($test_sql, {pg_async => PG_ASYNC});
+
+        my $cleared_by_sth_result = $count_pqclear->($sth_for_sth_result, 0);
+
+        $t = qq{Repeated \$sth->pg_result() on the same statement handle frees each old result ($name)};
+        is ($cleared_by_sth_result, $cycles * $results_per_cycle, $t);
+
+        my $cleared_by_dbh_result = $count_pqclear->($sth_for_dbh_result, 1);
+
+        $t = qq{Repeated \$dbh->pg_result() on the same statement handle frees each old result ($name)};
+        is ($cleared_by_dbh_result, $cycles * $results_per_cycle, $t);
+
+        $t = qq{Repeated \$dbh->pg_result() frees as many results as \$sth->pg_result() ($name)};
+        is ($cleared_by_dbh_result, $cleared_by_sth_result, $t);
+
+        $t = qq{Repeated \$dbh->pg_result() on the same statement handle still returns the correct row ($name)};
+        is ($lastrow, $expected_row, $t);
+    }
+
+    close $tracefh;
+
+} ## end of leaked async results skip
 
 cleanup_database($dbh,'test');
 $dbh_noerr->disconnect;
