@@ -30,44 +30,44 @@ my ($sth, $t);
 
 $sth = $dbh->prepare(q{INSERT INTO dbd_pg_test (id,bytetest,bytearray,testarray2) VALUES (?,?,'{1,2,3}','{5,6,7}')});
 
-$t='bytea insert test with string containing null and backslashes';
+$t='Insert bytea containing null and backslashes';
 $sth->bind_param(1, undef, { pg_type => PG_INT4 });
 $sth->bind_param(2, undef, { pg_type => PG_BYTEA });
 ok ($sth->execute(400, 'aa\\bb\\cc\\\0dd\\'), $t); ## nospellcheck
 
-$t='bytea insert test with string containing a single quote';
+$t='Insert bytea of a single quote';
 ok ($sth->execute(401, '\''), $t);
 
-$t='bytea (second) insert test with string containing a single quote';
+$t='Insert byte of a single quote (second time)';
 ok ($sth->execute(402, '\''), $t);
 
 my ($binary_in, $binary_out);
-$t='store binary data in BYTEA column';
-for(my $i=0; $i<256; $i++) { $binary_out .= chr($i); }
+$t='Insert bytea with binary data';
+for (my $i=0; $i<256; $i++) { $binary_out .= chr($i); }
 $sth->{pg_server_prepare} = 0;
 ok ($sth->execute(403, $binary_out), $t);
 $sth->{pg_server_prepare} = 1;
-ok ($sth->execute(404, $binary_out), $t);
+ok ($sth->execute(404, $binary_out), "$t (second time)");
 
-$t='store binary data in BYTEA column via SQL_BLOB';
+$t='Insert byte using SQL_BLOB flag';
 $sth = $dbh->prepare(q{INSERT INTO dbd_pg_test (id,bytetest,bytearray,testarray2) VALUES (?,?,'{1,2,3}','{5,6,7}')});
 $sth->bind_param(1, undef, { pg_type => PG_INT4 });
 $sth->bind_param(2, undef, SQL_BLOB);
 ok ($sth->execute(405, $binary_out), $t);
 
-$t='store binary data in BYTEA column via SQL_BINARY';
+$t='Insert bytea using SQL_BINARY flag';
 $sth = $dbh->prepare(q{INSERT INTO dbd_pg_test (id,bytetest,bytearray,testarray2) VALUES (?,?,'{1,2,3}','{5,6,7}')});
 $sth->bind_param(1, undef, { pg_type => PG_INT4 });
 $sth->bind_param(2, undef, SQL_BINARY);
 ok ($sth->execute(406, $binary_out), $t);
 
-$t='store binary data in BYTEA column via SQL_VARBINARY';
+$t='Insert bytea using SQL_VARBINARY flag';
 $sth = $dbh->prepare(q{INSERT INTO dbd_pg_test (id,bytetest,bytearray,testarray2) VALUES (?,?,'{1,2,3}','{5,6,7}')});
 $sth->bind_param(1, undef, { pg_type => PG_INT4 });
 $sth->bind_param(2, undef, SQL_VARBINARY);
 ok ($sth->execute(407, $binary_out), $t);
 
-$t='store binary data in BYTEA column via SQL_LONGVARBINARY';
+$t='Insert bytea using SQL_LONGVARBINARY flag';
 $sth = $dbh->prepare(q{INSERT INTO dbd_pg_test (id,bytetest,bytearray,testarray2) VALUES (?,?,'{1,2,3}','{5,6,7}')});
 $sth->bind_param(1, undef, { pg_type => PG_INT4 });
 $sth->bind_param(2, undef, SQL_LONGVARBINARY);
@@ -87,44 +87,32 @@ cleanup_database($dbh,'test');
 $dbh->disconnect();
 
 sub test_outputs {
+
     my $output = shift;
     $dbh->do(qq{SET bytea_output = '$output'}) if $output;
 
-    $t='Received correct text from BYTEA column with backslashes';
+    $t='Correct value from bytea column with backslashes';
     $t.=" ($output output)" if $output;
     $sth = $dbh->prepare(q{SELECT bytetest FROM dbd_pg_test WHERE id=?});
     $sth->execute(400);
     my $byte = $sth->fetchall_arrayref()->[0][0];
     is ($byte, 'aa\bb\cc\\\0dd\\', $t); ## nospellcheck
 
-    $t='Received correct text from BYTEA column with quote';
+    $t='Correct value from bytea column with a single quote';
     $t.=" ($output output)" if $output;
     $sth->execute(402);
     $byte = $sth->fetchall_arrayref()->[0][0];
     is ($byte, '\'', $t);
 
-    $t='Ensure proper handling of high bit characters';
+    $t='Correct value from bytea column with high bit characters';
     $t.=" ($output output)" if $output;
-    $sth->execute(403);
-    ($binary_in) = $sth->fetchrow_array();
-    cmp_ok ($binary_in, 'eq', $binary_out, $t);
-    $sth->execute(404);
-    ($binary_in) = $sth->fetchrow_array();
-    ok ($binary_in eq $binary_out, $t);
-    $sth->execute(405);
-    ($binary_in) = $sth->fetchrow_array();
-    cmp_ok ($binary_in, 'eq', $binary_out, $t);
-    $sth->execute(406);
-    ($binary_in) = $sth->fetchrow_array();
-    cmp_ok ($binary_in, 'eq', $binary_out, $t);
-    $sth->execute(407);
-    ($binary_in) = $sth->fetchrow_array();
-    cmp_ok ($binary_in, 'eq', $binary_out, $t);
-    $sth->execute(408);
-    ($binary_in) = $sth->fetchrow_array();
-    cmp_ok ($binary_in, 'eq', $binary_out, $t);
+    for my $val (403 .. 408) {
+        $sth->execute($val);
+        ($binary_in) = $sth->fetchrow_array();
+        cmp_ok ($binary_in, 'eq', $binary_out, "$t (id=$val)");
+    }
 
-    $t='quote properly handles bytea strings';
+    $t='Database handle method quote() returns correct bytea';
     $t.=" ($output output)" if $output;
     my $string = "abc\123\\def\0ghi";
     my $result = $dbh->quote($string, { pg_type => PG_BYTEA });

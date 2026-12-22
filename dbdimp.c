@@ -261,13 +261,15 @@ void dbd_init (dbistate_t *dbistate)
 
 
 /* ================================================================== */
-static int want_async_connect(pTHX_ SV *attrs)
+static int want_async_connect(pTHX_ SV *attribs)
 {
     SV **psv, *sv;
 
     return
-        attrs
-        && (psv = hv_fetchs((HV *)SvRV(attrs), "pg_async_connect", 0))
+        attribs
+        && SvROK(attribs)
+        && SvTYPE(SvRV(attribs)) == SVt_PVHV
+        && (psv = hv_fetchs((HV *)SvRV(attribs), "pg_async_connect", 0))
         && (sv = *psv)
         && SvTRUE(sv);
 }
@@ -772,7 +774,7 @@ int dbd_db_ping (SV * dbh)
 
     /* No matter what state we are in, send an empty query to the backend */
     TRACE_PQEXEC;
-    result = PQexec(imp_dbh->conn, "/* DBD::Pg ping test v3.21.2 */");
+    result = PQexec(imp_dbh->conn, "/* DBD::Pg ping test v3.22.0 */");
     TRACE_PQRESULTSTATUS;
     status = PQresultStatus(result);
     TRACE_PQCLEAR;
@@ -1931,7 +1933,7 @@ int dbd_st_prepare_sv (SV * sth, imp_sth_t * imp_sth, SV * statement_sv, SV * at
     imp_sth->nocolons         = imp_dbh->nocolons;
 
     /* Parse and set any attributes passed in */
-    if (attribs) {
+    if (attribs && SvROK(attribs) && SvTYPE(SvRV(attribs)) == SVt_PVHV) {
         if ((svp = hv_fetchs((HV*)SvRV(attribs),"pg_server_prepare", 0)) != NULL) {
             imp_sth->server_prepare = SvTRUE(*svp) ? DBDPG_TRUE : DBDPG_FALSE;
         }
@@ -2802,7 +2804,7 @@ int dbd_bind_ph (SV * sth, imp_sth_t * imp_sth, SV * ph_name, SV * newvalue, IV 
     }
 
     /* Check for a pg_type argument (sql_type already handled) */
-    if (attribs) {
+    if (attribs && SvROK(attribs) && SvTYPE(SvRV(attribs)) == SVt_PVHV) {
         if((svp = hv_fetchs((HV*)SvRV(attribs),"pg_type", 0)) != NULL)
             pg_type = (int)SvIV(*svp);
     }
@@ -2932,6 +2934,10 @@ SV * pg_stringify_array(SV *input, const char * array_delim, int server_version,
     SV * value;
 
     if (TSTART_slow) TRC(DBILOGFP, "%sBegin pg_stringify_array\n", THEADER_slow);
+
+    /* Callers should only pass arrayrefs; defend against misuse */
+    if (!SvROK(input) || SvTYPE(SvRV(input)) != SVt_PVAV)
+        croak("Cannot stringify a non-array reference");
 
     toparr = (AV *) SvRV(input);
     value = newSVpv("{", 1);
@@ -5884,10 +5890,11 @@ long pg_db_result (SV *h, imp_dbh_t *imp_dbh)
         else if (NULL == imp_sth && NULL != imp_dbh->async_sth) {
             CLEAR_LAST_RESULT(imp_dbh);
 
-            /* If the above wasn't the async handle's result, free that too */
-            if (imp_dbh->async_sth->result != imp_dbh->last_result) {
-                CLEAR_STH_RESULT(imp_dbh->async_sth);
-            }
+            /* The async statement owns its old result, so always free it
+               here. CLEAR_LAST_RESULT above will not have done so: it skips
+               shared results, which is what last_result is when it points at
+               this statement's result. */
+            CLEAR_STH_RESULT(imp_dbh->async_sth);
 
             imp_dbh->last_result = imp_dbh->async_sth->result = result;
             imp_dbh->result_shared = DBDPG_TRUE;
@@ -6169,6 +6176,12 @@ static int handle_old_async(pTHX_ SV * handle, imp_dbh_t * imp_dbh, const int as
 
                 imp_sth_t *orig_sth = async_sth;
 
+                /* Do not leave last_result pointing at the result we are about to free */
+                if (orig_sth->result == imp_dbh->last_result) {
+                   imp_dbh->last_result = NULL;
+                   imp_dbh->result_shared = DBDPG_FALSE;
+                }
+
                 CLEAR_STH_RESULT(orig_sth);
 
                 orig_sth->result = result;
@@ -6203,6 +6216,12 @@ static int handle_old_async(pTHX_ SV * handle, imp_dbh_t * imp_dbh, const int as
                      PGRES_TUPLES_OK != status) {
 
                 imp_sth_t *orig_sth = async_sth;
+
+                /* Do not leave last_result pointing at the result we are about to free */
+                if (orig_sth->result == imp_dbh->last_result) {
+                   imp_dbh->last_result = NULL;
+                   imp_dbh->result_shared = DBDPG_FALSE;
+                }
 
                 CLEAR_STH_RESULT(orig_sth);
 
