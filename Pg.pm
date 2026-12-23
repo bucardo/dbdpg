@@ -4310,6 +4310,28 @@ return zero and the C<state> method will return 57014.
 
 =back
 
+=head3 Asynchronous Prepares
+
+With C<pg_async>, a statement that uses a server-side prepare sends the prepare asynchronously too. With
+L<pg_prepare_now|/pg_prepare_now (boolean)>, L<prepare()|/prepare> sends it. Otherwise, the first
+L<execute()|/execute> that needs the prepared statement sends it, and the query uses the values bound at that
+L<execute()|/execute>.
+
+The query is not sent until the prepare has finished. A call to L<pg_ready()|/pg_ready> or
+L<pg_result()|/pg_result>, or a later command with C<PG_OLDQUERY_WAIT>, then sends it. If you have not called
+L<execute()|/execute>, no query runs. L<pg_ready()|/pg_ready> returns true once the prepare is done, and
+L<pg_result()|/pg_result> then returns C<0E0>.
+
+Call L<pg_result()|/pg_result> before you run anything else on the database handle, unless the next command has
+C<PG_OLDQUERY_WAIT> or C<PG_OLDQUERY_CANCEL>. A second L<execute()|/execute> of the same statement and a
+L<prepare()|/prepare> with L<pg_prepare_now|/pg_prepare_now (boolean)> both count as running something else. If
+L<execute()|/execute> cannot leave its query queued, for example because it must start a transaction first, it
+blocks until the prepare finishes.
+
+If a query is still waiting on its prepare, C<PG_OLDQUERY_CANCEL> and L<pg_cancel()|/pg_cancel> make sure it is
+never sent. If you destroy a statement handle while an asynchronous command is running, its server-side prepared
+statement stays until the database handle disconnects.
+
 =head3 Asynchronous Examples
 
 Here are some working examples of asynchronous queries. Note that we'll use the B<pg_sleep> function to emulate a

@@ -127,6 +127,7 @@ struct imp_sth_st {
     int         * PQfmts;    /* List of formats to pass to PQ* */
     Oid         * PQoids;    /* List of types to pass to PQ* */
     char   *prepare_name;    /* name of the prepared query; NULL if not prepared */
+    char  **async_vals;      /* copies of the values for an execute() deferred until its async prepare is done */
     char   *firstword;       /* first word of the statement */
 
     PGresult  *result;       /* result structure from the executed query */
@@ -146,6 +147,7 @@ struct imp_sth_st {
     bool   nocolons;         /* do not consider :1, :2 ... as valid placeholders */
     bool   use_inout;        /* Any placeholders using inout? */
     bool   all_bound;        /* Have all placeholders been bound? */
+    bool   async_exec_pending; /* execute() was called while an async prepare was outstanding */
 };
 
 
