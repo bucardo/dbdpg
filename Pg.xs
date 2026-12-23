@@ -935,6 +935,50 @@ pg_cancel(dbh)
     D_imp_dbh(dbh);
     ST(0) = pg_db_cancel(dbh, imp_dbh) ? &PL_sv_yes : &PL_sv_no;
 
+#ifdef DBIcf_Async
+void
+_async_read_ready(dbh)
+    SV *dbh
+    CODE:
+        D_imp_dbh(dbh);
+        int ready = pg_db_ready(dbh, imp_dbh);
+        if (ready == 0) {
+            XST_mIV(0, 0);
+        }
+        else if (ready > 0) {
+            long ret;
+            DBIh_ASYNC_CLEAR_WANT(imp_dbh);
+            if (imp_dbh->async_sth)
+                DBIh_ASYNC_CLEAR_WANT(imp_dbh->async_sth);
+            DBIh_ASYNC_NOTIFY_WATCHER(dbh, imp_dbh, imp_dbh->conn ? PQsocket(imp_dbh->conn) : -1, "on_remove", NULL);
+            ret = pg_db_result(dbh, imp_dbh);
+            if (ret == 0)
+                XST_mPV(0, "0E0");
+            else if (ret < -1)
+                XST_mUNDEF(0);
+            else
+                XST_mIV(0, ret);
+        }
+        else {
+            DBIh_ASYNC_CLEAR_WANT(imp_dbh);
+            if (imp_dbh->async_sth)
+                DBIh_ASYNC_CLEAR_WANT(imp_dbh->async_sth);
+            DBIh_ASYNC_NOTIFY_WATCHER(dbh, imp_dbh, imp_dbh->conn ? PQsocket(imp_dbh->conn) : -1, "on_remove", NULL);
+            XST_mUNDEF(0);
+        }
+
+void
+_async_write_ready(dbh)
+    SV *dbh
+    CODE:
+        D_imp_dbh(dbh);
+        int ret = pg_db_async_write_ready(dbh, imp_dbh);
+        if (ret < 0)
+            XST_mUNDEF(0);
+        else
+            XST_mIV(0, ret);
+#endif
+
 
 # -- end of DBD::Pg::db
 
@@ -989,6 +1033,50 @@ pg_result(sth)
             XST_mUNDEF(0);
         else
             XST_mIV(0, ret);
+
+#ifdef DBIcf_Async
+void
+_async_read_ready(sth)
+    SV *sth
+    CODE:
+        D_imp_sth(sth);
+        D_imp_dbh_from_sth;
+        int ready = pg_db_ready(sth, imp_dbh);
+        if (ready == 0) {
+            XST_mIV(0, 0);
+        }
+        else if (ready > 0) {
+            long ret;
+            DBIh_ASYNC_CLEAR_WANT(imp_sth);
+            DBIh_ASYNC_CLEAR_WANT(imp_dbh);
+            DBIh_ASYNC_NOTIFY_WATCHER(sth, imp_sth, imp_dbh->conn ? PQsocket(imp_dbh->conn) : -1, "on_remove", NULL);
+            ret = pg_db_result(sth, imp_dbh);
+            if (ret == 0)
+                XST_mPV(0, "0E0");
+            else if (ret < -1)
+                XST_mUNDEF(0);
+            else
+                XST_mIV(0, ret);
+        }
+        else {
+            DBIh_ASYNC_CLEAR_WANT(imp_sth);
+            DBIh_ASYNC_CLEAR_WANT(imp_dbh);
+            DBIh_ASYNC_NOTIFY_WATCHER(sth, imp_sth, imp_dbh->conn ? PQsocket(imp_dbh->conn) : -1, "on_remove", NULL);
+            XST_mUNDEF(0);
+        }
+
+void
+_async_write_ready(sth)
+    SV *sth
+    CODE:
+        D_imp_sth(sth);
+        D_imp_dbh_from_sth;
+        int ret = pg_db_async_write_ready(sth, imp_dbh);
+        if (ret < 0)
+            XST_mUNDEF(0);
+        else
+            XST_mIV(0, ret);
+#endif
 
 SV*
 pg_canonical_ids(sth)
