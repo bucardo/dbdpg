@@ -127,6 +127,12 @@ static int pg_st_deallocate_statement(pTHX_ SV *sth, imp_sth_t *imp_sth);
 static PGTransactionStatusType pg_db_txn_status (pTHX_ imp_dbh_t *imp_dbh);
 static int pg_db_start_txn (pTHX_ SV *dbh, imp_dbh_t *imp_dbh);
 static int handle_old_async(pTHX_ SV * handle, imp_dbh_t * imp_dbh, const int asyncflag);
+static ExecStatusType pg_st_finish_async_prepare(pTHX_ imp_dbh_t *imp_dbh, imp_sth_t *imp_sth, PGresult **error_result);
+static bool pg_st_needs_exec(imp_sth_t *imp_sth);
+static void pg_error_async_prepare(pTHX_ SV *h, imp_dbh_t *imp_dbh, ExecStatusType status, PGresult *prep_error);
+static void pg_st_defer_query(imp_sth_t *imp_sth);
+static void pg_st_drop_deferred_query(imp_sth_t *imp_sth);
+static int pg_st_send_deferred_query(pTHX_ imp_dbh_t *imp_dbh, imp_sth_t *imp_sth);
 static void pg_db_detect_client_encoding_utf8(pTHX_ imp_dbh_t *imp_dbh);
 
 static void ph_array_init(imp_sth_t *imp_sth)
@@ -1911,6 +1917,7 @@ int dbd_st_prepare_sv (SV * sth, imp_sth_t * imp_sth, SV * statement_sv, SV * at
     imp_sth->PQlens            = NULL;
     imp_sth->PQfmts            = NULL;
     imp_sth->PQoids            = NULL;
+    imp_sth->async_vals        = NULL;
     imp_sth->prepared_by_us    = DBDPG_FALSE; /* Set to 1 when actually done preparing */
     imp_sth->direct            = DBDPG_FALSE;
     imp_sth->is_dml            = DBDPG_FALSE; /* Not preparable DML until proved otherwise */
@@ -1919,6 +1926,7 @@ int dbd_st_prepare_sv (SV * sth, imp_sth_t * imp_sth, SV * statement_sv, SV * at
     imp_sth->has_current       = DBDPG_FALSE; /* Are any of the params DEFAULT? */
     imp_sth->use_inout         = DBDPG_FALSE; /* Are any of the placeholders using inout? */
     imp_sth->all_bound         = DBDPG_FALSE; /* Have all placeholders been bound? */
+    imp_sth->async_exec_pending = DBDPG_FALSE; /* Has execute() been called during an async prepare? */
     imp_sth->number_iterations = 0;
 
     /* Create the array of placeholders and array of segments */
@@ -2010,6 +2018,13 @@ int dbd_st_prepare_sv (SV * sth, imp_sth_t * imp_sth, SV * statement_sv, SV * at
         && imp_sth->prepare_now
         ) {
         if (TRACE5_slow) TRC(DBILOGFP, "%sRunning an immediate prepare\n", THEADER_slow);
+
+        /* The prepare would discard the result of any async command still running, so finish that command first */
+        if (DBH_ASYNC == imp_dbh->async_status
+            && 0 != handle_old_async(aTHX_ sth, imp_dbh, imp_sth->async_flag)) {
+            if (TEND_slow) TRC(DBILOGFP, "%sEnd dbd_st_prepare (error: async query running)\n", THEADER_slow);
+            return 0;
+        }
 
         if (pg_st_prepare_statement(aTHX_ sth, imp_sth)!=0) {
             TRACE_PQERRORMESSAGE;
@@ -3440,16 +3455,172 @@ long pg_quickexec (SV * dbh, const char * sql, const int asyncflag)
 
 
 /* ================================================================== */
-/* Return value <= -2:error, >=0:ok row count, (-1=unknown count) */
-static int pq_send_prepared_query (pTHX_ imp_dbh_t * imp_dbh, imp_sth_t * imp_sth)
+/*
+  Wait for the result of the async prepare sent for imp_sth. Returns PGRES_COMMAND_OK or the status of the failure,
+  and clears imp_sth->async_status.
+    - On success, prepared_by_us is set, and prepare_number is incremented so the next prepare gets a new name.
+    - On failure, or if another command took the result, prepare_name is freed. If error_result is not NULL, the
+      caller gets the error result there and must PQclear it.
+*/
+static ExecStatusType pg_st_finish_async_prepare(pTHX_ imp_dbh_t *imp_dbh, imp_sth_t *imp_sth, PGresult **error_result)
 {
-    TRACE_PQSENDQUERYPREPARED;
-    return PQsendQueryPrepared (imp_dbh->conn,
-                                imp_sth->prepare_name, imp_sth->numphs,
-                                imp_sth->PQvals, imp_sth->PQlens, imp_sth->PQfmts,
-                                0);
+    PGresult      *result;
+    PGresult      *first_error = NULL;
+    ExecStatusType status;
+    ExecStatusType prep_status = PGRES_COMMAND_OK;
+    bool           seen_result = DBDPG_FALSE;
+
+    if (TSTART_slow) TRC(DBILOGFP, "%sBegin pg_st_finish_async_prepare (%s, exec pending: %d)\n",
+                         THEADER_slow, imp_sth->prepare_name ? imp_sth->prepare_name : "",
+                         imp_sth->async_exec_pending);
+
+    TRACE_PQGETRESULT;
+    while ((result = PQgetResult(imp_dbh->conn)) != NULL) {
+        seen_result = DBDPG_TRUE;
+        if (PGRES_COMMAND_OK == prep_status) {
+            status = set_sqlstate(aTHX_ imp_dbh, result);
+            if (PGRES_COMMAND_OK != status) {
+                prep_status = status;
+                first_error = result;
+                continue;
+            }
+        }
+        TRACE_PQCLEAR;
+        PQclear(result);
+    }
+
+    /*
+      If there is no result, another command took it or the connection is gone. Nobody can tell whether the statement
+      exists, so treat the prepare as failed.
+    */
+    if (!seen_result) {
+        prep_status = set_sqlstate(aTHX_ imp_dbh, NULL);
+        if (TRACE3_slow) TRC(DBILOGFP, "%sNo result for async prepare\n", THEADER_slow);
+    }
+
+    imp_sth->async_status = STH_NO_ASYNC;
+
+    if (PGRES_COMMAND_OK == prep_status) {
+        imp_sth->prepared_by_us = DBDPG_TRUE;
+        ++imp_dbh->prepare_number;
+    }
+    else {
+        /* The statement may not exist, so do not use or deallocate it later */
+        Safefree(imp_sth->prepare_name);
+        imp_sth->prepare_name = NULL;
+        if (error_result) {
+            *error_result = first_error;
+        }
+        else {
+            TRACE_PQCLEAR;
+            PQclear(first_error);
+        }
+    }
+
+    if (TEND_slow) TRC(DBILOGFP, "%sEnd pg_st_finish_async_prepare (status: %d)\n", THEADER_slow, prep_status);
+    return prep_status;
+
+} /* end of pg_st_finish_async_prepare */
+
+
+/*
+  Report a failed async prepare, given the status and error result that pg_st_finish_async_prepare returned, then
+  PQclear the error result
+*/
+static void pg_error_async_prepare(pTHX_ SV *h, imp_dbh_t *imp_dbh, ExecStatusType status, PGresult *prep_error)
+{
+    if (prep_error) {
+        TRACE_PQRESULTERRORMESSAGE;
+        pg_error(aTHX_ h, status, PQresultErrorMessage(prep_error));
+        TRACE_PQCLEAR;
+        PQclear(prep_error);
+    }
+    else {
+        TRACE_PQSTATUS;
+        if (NULL == imp_dbh->conn || CONNECTION_BAD == PQstatus(imp_dbh->conn)) {
+            /* The connection is gone, and the libpq message says why */
+            TRACE_PQERRORMESSAGE;
+            pg_error(aTHX_ h, status, PQerrorMessage(imp_dbh->conn));
+        }
+        else {
+            pg_error(aTHX_ h, status,
+                     "The result of an asynchronous prepare was lost: another command used the connection first");
+        }
+    }
 }
 
+
+/* ================================================================== */
+/* Returns true when execute() must send the statement as plain text, with PQexec or PQsendQuery */
+static bool pg_st_needs_exec(imp_sth_t *imp_sth)
+{
+    return !imp_sth->is_dml
+        || imp_sth->has_default
+        || imp_sth->has_current
+        || imp_sth->direct
+        || !imp_sth->numphs
+        || !imp_sth->server_prepare;
+}
+
+
+/* ================================================================== */
+/*
+  Record that execute() is waiting for the async prepare of the statement, and copy the bound values. The query is
+  sent later, and binding the placeholders again before then can change or free the buffers in PQvals.
+*/
+static void pg_st_defer_query(imp_sth_t *imp_sth)
+{
+    pg_st_drop_deferred_query(imp_sth);
+
+    if (imp_sth->numphs > 0 && NULL != imp_sth->PQvals) {
+        Newz(0, imp_sth->async_vals, (size_t)imp_sth->numphs, char *); /* freed in pg_st_drop_deferred_query */
+        for (int p = 0; p < ph_array_count(imp_sth) && p < imp_sth->numphs; p++) {
+            ph_t *currph = ph_array_element(imp_sth, p);
+            if (NULL != imp_sth->PQvals[p]) {
+                Newx(imp_sth->async_vals[p], currph->valuelen + 1, char);
+                Copy(imp_sth->PQvals[p], imp_sth->async_vals[p], currph->valuelen + 1, char);
+                imp_sth->PQvals[p] = imp_sth->async_vals[p];
+            }
+        }
+    }
+
+    imp_sth->async_exec_pending = DBDPG_TRUE;
+}
+
+/* Free the copied values once the deferred query has been sent, or will never be sent */
+static void pg_st_drop_deferred_query(imp_sth_t *imp_sth)
+{
+    if (NULL != imp_sth->async_vals) {
+        for (int p = 0; p < imp_sth->numphs; p++) {
+            char *copy = imp_sth->async_vals[p];
+            /* Clear pointers to the copies. execute() fills PQvals again before each use. */
+            if (NULL != imp_sth->PQvals && imp_sth->PQvals[p] == copy)
+                imp_sth->PQvals[p] = NULL;
+            Safefree(copy);
+        }
+        Safefree(imp_sth->async_vals);
+        imp_sth->async_vals = NULL;
+    }
+    imp_sth->async_exec_pending = DBDPG_FALSE;
+}
+
+/* Send the query that execute() deferred until its async prepare was done. Returns 1 if sent, 0 on failure. */
+static int pg_st_send_deferred_query (pTHX_ imp_dbh_t * imp_dbh, imp_sth_t * imp_sth)
+{
+    int ret;
+
+    TRACE_PQSENDQUERYPREPARED;
+    ret = PQsendQueryPrepared (imp_dbh->conn,
+                               imp_sth->prepare_name, imp_sth->numphs,
+                               imp_sth->PQvals, imp_sth->PQlens, imp_sth->PQfmts,
+                               0);
+    /* PQsendQueryPrepared has copied the values, so the copies can be freed */
+    pg_st_drop_deferred_query(imp_sth);
+    return ret;
+}
+
+/* ================================================================== */
+/* Return value <= -2:error, >=0:ok row count, (-1=unknown count) */
 long dbd_st_execute (SV * sth, imp_sth_t * imp_sth)
 {
     dTHX;
@@ -3502,7 +3673,15 @@ long dbd_st_execute (SV * sth, imp_sth_t * imp_sth)
         return -2;
 
     default:
-        if (imp_dbh->async_status && STH_ASYNC_PREPARE != imp_sth->async_status) {
+        /*
+          A running async command is an old async query unless all of these hold:
+            - it is an async prepare of this statement
+            - no execute() is waiting for it yet, for example because prepare() sent it for pg_prepare_now
+          An earlier execute() of this statement that is still waiting for its prepare is an old async query.
+        */
+        if (!(STH_ASYNC_PREPARE == imp_sth->async_status
+              && imp_dbh->async_sth == imp_sth
+              && !imp_sth->async_exec_pending)) {
             if (TRACE7_slow) TRC(DBILOGFP, "%sAttempting to handle existing async transaction\n", THEADER_slow);
             ret = handle_old_async(aTHX_ sth, imp_dbh, imp_sth->async_flag);
             if (ret) {
@@ -3510,6 +3689,40 @@ long dbd_st_execute (SV * sth, imp_sth_t * imp_sth)
                 return ret;
             }
         }
+    }
+
+    /*
+      Block here until the async prepare of this statement finishes, unless the query can be sent later. That needs
+      all of these:
+        - this execute() is async
+        - the query will be sent with PQsendQueryPrepared
+        - no BEGIN has to be sent first
+    */
+    if (STH_ASYNC_PREPARE == imp_sth->async_status
+        && (!(imp_sth->async_flag & PG_ASYNC)
+            || pg_st_needs_exec(imp_sth)
+            || (!imp_dbh->done_begin && !DBIc_has(imp_dbh, DBIcf_AutoCommit)))) {
+        PGresult *prep_error = NULL;
+
+        if (TRACE5_slow) TRC(DBILOGFP, "%sWaiting for async prepare to complete (%s)\n",
+                             THEADER_slow, imp_sth->prepare_name);
+
+        status = pg_st_finish_async_prepare(aTHX_ imp_dbh, imp_sth, &prep_error);
+        if (imp_dbh->async_sth == imp_sth) {
+            imp_dbh->async_status = DBH_NO_ASYNC;
+            imp_dbh->async_sth = NULL;
+        }
+        if (PGRES_COMMAND_OK != status) {
+            pg_error_async_prepare(aTHX_ sth, imp_dbh, status, prep_error);
+            if (TEND_slow) TRC(DBILOGFP, "%sEnd dbd_st_execute (error: async prepare failed)\n", THEADER_slow);
+            return -2;
+        }
+    }
+
+    /* Results auto-retrieved (PG_OLDQUERY_WAIT) for an earlier execute() are stale now */
+    if (STH_ASYNC_AUTORETRIEVED == imp_sth->async_status
+        || STH_ASYNC_AUTOERROR == imp_sth->async_status) {
+        imp_sth->async_status = STH_NO_ASYNC;
     }
 
     /* If not autocommit, start a new transaction */
@@ -3564,21 +3777,7 @@ long dbd_st_execute (SV * sth, imp_sth_t * imp_sth)
     /* Increment our count */
     imp_sth->number_iterations++;
 
-    /* We use PQexec if:
-       1. The statement is *not* DML (e.g. is DDL, which cannot be prepared)
-       2. We have a DEFAULT parameter
-       3. We have a CURRENT parameter
-       4. pg_direct is true
-       5. There are no placeholders
-       6. pg_server_prepare is false
-    */
-    if (!imp_sth->is_dml
-        || imp_sth->has_default
-        || imp_sth->has_current
-        || imp_sth->direct
-        || !imp_sth->numphs
-        || !imp_sth->server_prepare
-        )
+    if (pg_st_needs_exec(imp_sth))
         pqtype = PQTYPE_EXEC;
     else if (STH_ASYNC_PREPARE == imp_sth->async_status ) {
         pqtype = PQTYPE_PREPARED;
@@ -3819,14 +4018,18 @@ long dbd_st_execute (SV * sth, imp_sth_t * imp_sth)
                 return -2;
             }
         } else if (STH_ASYNC_PREPARE == imp_sth->async_status) {
-            if (TRACE5_slow) TRC(DBILOGFP, "%swaiting for async preprare to complete (%s)\n",
+            if (TRACE5_slow) TRC(DBILOGFP, "%swaiting for async prepare to complete (%s)\n",
                                  THEADER_slow, imp_sth->prepare_name);
         } else {
             if (TRACE5_slow) TRC(DBILOGFP, "%sUsing previously prepared statement (%s)\n",
                             THEADER_slow, imp_sth->prepare_name);
         }
 
-        if (STH_ASYNC_PREPARE != imp_sth->async_status) {
+        if (STH_ASYNC_PREPARE == imp_sth->async_status) {
+            /* The prepare is still running, so the query is sent once it is done */
+            pg_st_defer_query(imp_sth);
+        }
+        else {
             if (TRACE7_slow) {
                 for (p=0; p < ph_array_count(imp_sth); p++) {
                     TRC(DBILOGFP, "%sPQexecPrepared item #%d\n", THEADER_slow, p);
@@ -4210,6 +4413,16 @@ static int pg_st_deallocate_statement (pTHX_ SV * sth, imp_sth_t * imp_sth)
         return 0;
     }
 
+    /*
+      Sending a command now would discard the result of the async command that is still running. Leave the prepared
+      statement in place instead. It goes away when the session ends.
+    */
+    if (DBH_ASYNC == imp_dbh->async_status) {
+        if (TRACEWARN_slow) TRC(DBILOGFP, "%sAsync command running, so no deallocate\n", THEADER_slow);
+        if (TEND_slow) TRC(DBILOGFP, "%sEnd pg_st_deallocate_statement (cannot deallocate: async)\n", THEADER_slow);
+        return 1;
+    }
+
     tempsqlstate[0] = '\0';
 
     /* What is our status? */
@@ -4348,6 +4561,7 @@ void dbd_st_destroy (SV * sth, imp_sth_t * imp_sth)
         }
     }
 
+    pg_st_drop_deferred_query(imp_sth);
     Safefree(imp_sth->prepare_name);
     Safefree(imp_sth->type_info);
     Safefree(imp_sth->firstword);
@@ -5766,46 +5980,36 @@ long pg_db_result (SV *h, imp_dbh_t *imp_dbh)
     }
 
     /*
-      If an async prepare is outstanding, the result waiting for us is that
-      of the prepare, not of the query. Deal with it, then send the actual
-      query and collect its result below (same as pg_db_ready does).
+      If an async prepare is outstanding, the waiting result belongs to the prepare, not to a query. Collect it, then
+      send the query if execute() was called meanwhile. If execute() has not been called, for example after prepare()
+      with pg_prepare_now, there is no query to run, and pg_result() returns 0.
     */
     if (imp_dbh->async_sth && STH_ASYNC_PREPARE == imp_dbh->async_sth->async_status) {
         imp_sth_t *prep_sth = imp_dbh->async_sth;
-        ExecStatusType prep_status = PGRES_COMMAND_OK;
+        PGresult *prep_error = NULL;
 
-        TRACE_PQGETRESULT;
-        while ((result = PQgetResult(imp_dbh->conn)) != NULL) {
-            status = set_sqlstate(aTHX_ imp_dbh, result);
-            if (PGRES_COMMAND_OK != status) {
-                if (PGRES_COMMAND_OK == prep_status) {
-                    TRACE_PQRESULTERRORMESSAGE;
-                    pg_error(aTHX_ h, status, PQresultErrorMessage(result));
-                }
-                prep_status = status;
+        status = pg_st_finish_async_prepare(aTHX_ imp_dbh, prep_sth, &prep_error);
+        if (PGRES_COMMAND_OK != status) {
+            pg_st_drop_deferred_query(prep_sth);
+            /* A cancelled prepare is not an error */
+            if (0 == strncmp(imp_dbh->sqlstate, "57014", 5)) {
+                rows = 0;
+                TRACE_PQCLEAR;
+                PQclear(prep_error);
             }
-            TRACE_PQCLEAR;
-            PQclear(result);
-        }
-
-        if (PGRES_COMMAND_OK != prep_status) {
-            /* The statement was never created, so do not try to deallocate it later */
-            Safefree(prep_sth->prepare_name);
-            prep_sth->prepare_name = NULL;
-            prep_sth->async_status = STH_NO_ASYNC;
-            prep_sth->rows = -2;
+            else {
+                rows = -2;
+                pg_error_async_prepare(aTHX_ h, imp_dbh, status, prep_error);
+            }
+            prep_sth->rows = rows;
             imp_dbh->async_status = DBH_NO_ASYNC;
-            if (TEND_slow) TRC(DBILOGFP, "%sEnd pg_db_result (error: async prepare failed)\n", THEADER_slow);
-            return -2;
+            if (TEND_slow) TRC(DBILOGFP, "%sEnd pg_db_result (async prepare failed, rows: %ld)\n", THEADER_slow, rows);
+            return rows;
         }
 
-        prep_sth->prepared_by_us = DBDPG_TRUE;
-        ++imp_dbh->prepare_number;
-
-        if (!pq_send_prepared_query(aTHX_ imp_dbh, prep_sth)) {
+        if (prep_sth->async_exec_pending && !pg_st_send_deferred_query(aTHX_ imp_dbh, prep_sth)) {
             TRACE_PQERRORMESSAGE;
             pg_error(aTHX_ h, PGRES_FATAL_ERROR, PQerrorMessage(imp_dbh->conn));
-            prep_sth->async_status = STH_NO_ASYNC;
             prep_sth->rows = -2;
             imp_dbh->async_status = DBH_NO_ASYNC;
             if (TEND_slow) TRC(DBILOGFP, "%sEnd pg_db_result (error: PQsendQueryPrepared failed)\n", THEADER_slow);
@@ -5952,7 +6156,6 @@ static int pg_db_ready_error(SV *h, imp_dbh_t *imp_dbh, char *pq_call)
 int pg_db_ready(SV *h, imp_dbh_t *imp_dbh)
 {
     struct imp_sth_st *imp_sth;
-    PGresult *result;
     int ret, status;
     dTHX;
 
@@ -5994,40 +6197,37 @@ int pg_db_ready(SV *h, imp_dbh_t *imp_dbh)
         ret = 1;
 
         /*
-          If async prepare has been used, deal with the result of the
-          prepare call and send the actual query afterwards if the
-          prepare was successful.
+          If async prepare has been used, collect the result of the prepare. If execute() was called meanwhile, send
+          the query and return 0, because the query has only just been sent. If not, for example after prepare() with
+          pg_prepare_now, the prepare was the whole command and pg_ready() returns 1.
         */
         imp_sth = imp_dbh->async_sth;
         if (imp_sth && STH_ASYNC_PREPARE == imp_sth->async_status) {
-            status = PGRES_COMMAND_OK;
-            TRACE_PQGETRESULT;
-            while ((result = PQgetResult(imp_dbh->conn))) {
-                ret = set_sqlstate(aTHX_ imp_dbh, result);
-                if (ret != PGRES_COMMAND_OK) status = ret;
-                TRACE_PQCLEAR;
-                PQclear(result);
-            }
+            PGresult *prep_error = NULL;
 
+            status = pg_st_finish_async_prepare(aTHX_ imp_dbh, imp_sth, &prep_error);
             if (PGRES_COMMAND_OK != status) {
-                Safefree(imp_sth->prepare_name);
-                imp_sth->prepare_name = NULL;
-                imp_sth->async_status = STH_NO_ASYNC;
+                pg_st_drop_deferred_query(imp_sth);
 
-                imp_dbh->async_status = 0;
+                imp_dbh->async_status = DBH_NO_ASYNC;
                 imp_dbh->async_sth = NULL;
 
-                return pg_db_ready_error(h, imp_dbh, "PQsendPrepare");
+                pg_error_async_prepare(aTHX_ h, imp_dbh, status, prep_error);
+                if (TEND_slow) TRC(DBILOGFP, "%sEnd pg_db_ready (error: async prepare failed)\n", THEADER_slow);
+                return -2;
             }
 
-            imp_sth->prepared_by_us = DBDPG_TRUE;
-            ++imp_dbh->prepare_number;
-
-            ret = pq_send_prepared_query(aTHX_ imp_dbh, imp_sth);
-            if (!ret) return pg_db_ready_error(h, imp_dbh, "PQsendQueryPrepared");
+            if (imp_sth->async_exec_pending) {
+                ret = pg_st_send_deferred_query(aTHX_ imp_dbh, imp_sth);
+                if (!ret) {
+                    imp_sth->async_status = STH_NO_ASYNC;
+                    imp_dbh->async_status = DBH_NO_ASYNC;
+                    imp_dbh->async_sth = NULL;
+                    return pg_db_ready_error(h, imp_dbh, "PQsendQueryPrepared");
+                }
+                ret = 0;
+            }
             imp_sth->async_status = STH_ASYNC;
-
-            ret = 0;
        }
     }
 
@@ -6057,6 +6257,10 @@ int pg_db_send_cancel(SV *h, imp_dbh_t *imp_dbh)
     if (!do_send_cancel(h, imp_dbh, "pg_db_send_cancel"))
         return DBDPG_FALSE;
 
+    /* A query still waiting for its async prepare has not been sent yet. Make sure it never is. */
+    if (imp_dbh->async_sth && STH_ASYNC_PREPARE == imp_dbh->async_sth->async_status)
+        pg_st_drop_deferred_query(imp_dbh->async_sth);
+
     if (TEND_slow) TRC(DBILOGFP, "%sEnd pg_db_send_cancel\n", THEADER_slow);
     return DBDPG_TRUE;
 } /* end of pg_db_send_cancel */
@@ -6071,17 +6275,25 @@ int pg_db_send_cancel(SV *h, imp_dbh_t *imp_dbh)
 int pg_db_cancel(SV *h, imp_dbh_t *imp_dbh)
 {
     dTHX;
+    bool deferred_query;
 
     if (TSTART_slow) TRC(DBILOGFP, "%sBegin pg_db_cancel (async status: %d)\n",
                     THEADER_slow, imp_dbh->async_status);
 
+    /* A query still waiting for its async prepare is cancelled by never sending it */
+    deferred_query = imp_dbh->async_sth
+        && STH_ASYNC_PREPARE == imp_dbh->async_sth->async_status
+        && imp_dbh->async_sth->async_exec_pending;
+
     if (!pg_db_send_cancel(h, imp_dbh))
         return DBDPG_FALSE;
 
-    pg_db_result(h, imp_dbh);
+    /* If the prepare failed, there was nothing to cancel, so do not report success */
+    if (-2 == pg_db_result(h, imp_dbh))
+        deferred_query = DBDPG_FALSE;
 
     if (TEND_slow) TRC(DBILOGFP, "%sEnd pg_db_cancel\n", THEADER_slow);
-    return 0 == strncmp(imp_dbh->sqlstate, "57014", 5);
+    return deferred_query || 0 == strncmp(imp_dbh->sqlstate, "57014", 5);
 } /* end of pg_db_cancel */
 
 /* ================================================================== */
@@ -6120,6 +6332,85 @@ static int handle_old_async(pTHX_ SV * handle, imp_dbh_t * imp_dbh, const int as
 
     async_sth = imp_dbh->async_sth;
 
+    /* Without a connection (after disconnect) there is nothing left to collect or send */
+    if (NULL == imp_dbh->conn) {
+        if (async_sth)
+            pg_st_drop_deferred_query(async_sth);
+        goto old_async_done;
+    }
+
+    /*
+      If the old async command is a prepare, collect its result first, so we know whether the statement exists. No
+      query has been sent yet. If execute() is waiting for the prepare, PG_OLDQUERY_WAIT sends that query and waits
+      for it. PG_OLDQUERY_CANCEL cancels a prepare that is still running, and the query is never sent.
+    */
+    if (async_sth && STH_ASYNC_PREPARE == async_sth->async_status
+        && (asyncflag & (PG_OLDQUERY_CANCEL | PG_OLDQUERY_WAIT))) {
+        PGresult *prep_error = NULL;
+        bool      cancel_sent = DBDPG_FALSE;
+
+        if (asyncflag & PG_OLDQUERY_CANCEL) {
+            if (TRACE3_slow) TRC(DBILOGFP, "%sCancelling old async prepare\n", THEADER_slow);
+            pg_st_drop_deferred_query(async_sth);
+            TRACE_PQISBUSY;
+            if (PQisBusy(imp_dbh->conn)) {
+                if (!do_send_cancel(handle, imp_dbh, "handle_old_async"))
+                    return -2;
+                cancel_sent = DBDPG_TRUE;
+            }
+        }
+        else if (TRACE3_slow) TRC(DBILOGFP, "%sWaiting for old async prepare to finish\n", THEADER_slow);
+
+        ret = pg_st_finish_async_prepare(aTHX_ imp_dbh, async_sth, &prep_error);
+
+        if (asyncflag & PG_OLDQUERY_CANCEL) {
+            TRACE_PQCLEAR;
+            PQclear(prep_error);
+            /* Roll back if the cancel or the failed prepare left a transaction open */
+            if (cancel_sent || PGRES_COMMAND_OK != ret) {
+                TRACE_PQTRANSACTIONSTATUS;
+                if (PQTRANS_IDLE != PQtransactionStatus(imp_dbh->conn)) {
+                    run_sql(aTHX_ imp_dbh, "rollback");
+                    imp_dbh->done_begin = DBDPG_FALSE;
+                }
+            }
+            goto old_async_done;
+        }
+
+        if (PGRES_COMMAND_OK != ret) {
+            pg_st_drop_deferred_query(async_sth);
+            if (prep_error) {
+                /* Keep the error for the owning statement, so pg_result() on that statement reports it */
+                if (async_sth->result == imp_dbh->last_result) {
+                    imp_dbh->last_result = NULL;
+                    imp_dbh->result_shared = DBDPG_FALSE;
+                }
+                CLEAR_STH_RESULT(async_sth);
+                async_sth->result = prep_error;
+                async_sth->rows = -2;
+                async_sth->async_status = STH_ASYNC_AUTOERROR;
+            }
+            goto old_async_done;
+        }
+
+        if (!async_sth->async_exec_pending)
+            goto old_async_done;
+
+        if (!pg_st_send_deferred_query(aTHX_ imp_dbh, async_sth)) {
+            TRACE_PQERRORMESSAGE;
+            pg_error(aTHX_ handle, PGRES_FATAL_ERROR, PQerrorMessage(imp_dbh->conn));
+            async_sth->async_status = STH_NO_ASYNC;
+            imp_dbh->async_status = DBH_NO_ASYNC;
+            imp_dbh->async_sth = NULL;
+            if (TEND_slow) TRC(DBILOGFP,
+                               "%sEnd handle_old_async (error: PQsendQueryPrepared failed)\n",
+                               THEADER_slow);
+            return -2;
+        }
+        async_sth->async_status = STH_ASYNC;
+        /* Go on to wait for the result of the query */
+    }
+
     if (asyncflag & PG_OLDQUERY_CANCEL) {
         /* Cancel the outstanding query */
         if (TRACE3_slow) { TRC(DBILOGFP, "%sCancelling old async command\n", THEADER_slow); }
@@ -6144,12 +6435,6 @@ static int handle_old_async(pTHX_ SV * handle, imp_dbh_t * imp_dbh, const int as
                     status = -1;
             }
 
-            if (async_sth && STH_ASYNC_PREPARE == async_sth->async_status
-                && -1 == status) {
-                Safefree(async_sth->prepare_name);
-                async_sth->prepare_name = NULL;
-            }
-
             TRACE_PQTRANSACTIONSTATUS;
             if (PQTRANS_IDLE != PQtransactionStatus(imp_dbh->conn)) {
                 /* We need to rollback! - reprepare!? */
@@ -6164,7 +6449,6 @@ static int handle_old_async(pTHX_ SV * handle, imp_dbh_t * imp_dbh, const int as
         /* Finish up the outstanding query and throw out the result, unless an error */
         if (TRACE3_slow) { TRC(DBILOGFP, "%sWaiting for old async command to finish\n", THEADER_slow); }
 
-    wait_for_result:
         TRACE_PQGETRESULT;
         while ((result = PQgetResult(imp_dbh->conn)) != NULL) {
             status = set_sqlstate(aTHX_ imp_dbh, result);
@@ -6266,26 +6550,6 @@ static int handle_old_async(pTHX_ SV * handle, imp_dbh_t * imp_dbh, const int as
             }
         }
 
-        /* If an async prepare has just succeeded, the actual query also needs
-           to be sent & the result dealt with */
-        if (async_sth && async_sth->async_status == STH_ASYNC_PREPARE
-            && status == PGRES_COMMAND_OK) {
-            async_sth->prepared_by_us = DBDPG_TRUE;
-            ++imp_dbh->prepare_number;
-
-            ret = pq_send_prepared_query(aTHX_ imp_dbh, async_sth);
-            if (!ret) {
-                TRACE_PQERRORMESSAGE;
-                pg_error(aTHX_ handle, PGRES_FATAL_ERROR, PQerrorMessage(imp_dbh->conn));
-                if (TEND_slow) TRC(DBILOGFP,
-                                   "%sEnd handle_old_async (error: PQsendQueryPrepared failed)\n",
-                                   THEADER_slow);
-                return -2;
-            }
-
-            async_sth->async_status = STH_ASYNC;
-            goto wait_for_result;
-        }
     }
     else {
         pg_error(aTHX_ handle, PGRES_FATAL_ERROR, "Cannot execute until previous async query has finished");
@@ -6293,6 +6557,7 @@ static int handle_old_async(pTHX_ SV * handle, imp_dbh_t * imp_dbh, const int as
         return -2;
     }
 
+  old_async_done:
     /* If we made it this far, safe to assume there is no running query */
     imp_dbh->async_status = DBH_NO_ASYNC;
     if (async_sth) {

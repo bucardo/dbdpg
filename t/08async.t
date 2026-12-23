@@ -26,7 +26,7 @@ if (! $dbh_noerr) {
 $dbh_noerr->{RaiseError} = 0;
 $dbh_noerr->{PrintError} = 0;
 
-plan tests => 146;
+plan tests => 197;
 
 isnt ($dbh, undef, 'Connect to database for async testing');
 
@@ -662,7 +662,7 @@ $sth1->finish;
 
 ## pg_result() without pg_ready() must still send the query after an async prepare (GH #217)
 
-$dbh->do(q{CREATE TEMP TABLE dbd_pg_async217 (id INT PRIMARY KEY)});
+$dbh->do(q{CREATE TABLE dbd_pg_async217 (id INT PRIMARY KEY, t TEXT)});
 my $async217_ids = sub {
     my $ids = $dbh->selectcol_arrayref(q{SELECT id FROM dbd_pg_async217 ORDER BY id});
     $dbh->do(q{DELETE FROM dbd_pg_async217});
@@ -723,6 +723,247 @@ $t=q{Database handle is usable after a failed async prepare};
 is ($dbh_noerr->{pg_async_status}, 0, $t);
 eval { $dbh_noerr->do('SELECT 1') or die $dbh_noerr->errstr };
 is ($@, q{}, "$t - synchronous query works");
+
+## An async prepare that no execute() is waiting on must never run the query
+
+$t=q{pg_prepare_now: pg_result() before execute() runs nothing};
+$sth1 = $dbh->prepare($insert217, { pg_async => PG_ASYNC, pg_prepare_now => 1 });
+$res = $dbh->pg_result;
+is ($res, '0E0', $t);
+is_deeply ($async217_ids->(), [], "$t - no row inserted");
+
+$t=q{pg_prepare_now: execute() after pg_result() uses the prepared statement};
+$sth1->execute(1);
+$res = $dbh->pg_result;
+is ($res, 1, $t);
+is_deeply ($async217_ids->(), [1], "$t - row inserted");
+
+$t=q{pg_prepare_now: pg_ready() before execute() runs nothing};
+$sth1 = $dbh->prepare($insert217, { pg_async => PG_ASYNC, pg_prepare_now => 1 });
+$res = 0;
+for (1..500) { last if $res = $dbh->pg_ready; sleep 0.01; }
+is ($res, 1, $t);
+is ($dbh->pg_result, '0E0', "$t - pg_result() then returns 0E0");
+is_deeply ($async217_ids->(), [], "$t - no row inserted");
+
+$t=q{pg_prepare_now: PG_OLDQUERY_WAIT from another handle runs nothing};
+$sth1 = $dbh->prepare($insert217, { pg_async => PG_ASYNC, pg_prepare_now => 1 });
+$sth2 = $dbh->prepare(q{SELECT 1}, { pg_async => PG_ASYNC + PG_OLDQUERY_WAIT });
+$sth2->execute;
+is ($sth2->pg_result, 1, $t);
+is_deeply ($async217_ids->(), [], "$t - no row inserted");
+$sth1->execute(2);
+is ($dbh->pg_result, 1, "$t - later execute() works");
+is_deeply ($async217_ids->(), [2], "$t - later execute() inserts its row");
+
+$t=q{pg_prepare_now: destroying the handle before execute() runs nothing};
+undef $sth1;
+$sth1 = $dbh->prepare($insert217, { pg_async => PG_ASYNC, pg_prepare_now => 1 });
+undef $sth1;
+is_deeply ($async217_ids->(), [], $t);
+
+$t=q{pg_prepare_now: PG_OLDQUERY_CANCEL from another handle does not reuse the statement name};
+$sth1 = $dbh->prepare($insert217, { pg_async => PG_ASYNC, pg_prepare_now => 1 });
+$sth2 = $dbh->prepare(q{SELECT 1}, { pg_async => PG_ASYNC + PG_OLDQUERY_CANCEL });
+eval {
+    $sth2->execute;
+    $sth2->pg_result;
+    $sth3 = $dbh->prepare($insert217, { pg_prepare_now => 1 });
+    $sth3->execute(3);
+};
+is ($@, q{}, $t);
+is_deeply ($async217_ids->(), [3], "$t - only the later row inserted");
+undef $sth3;
+
+$t=q{pg_prepare_now without placeholders: execute() waits for the prepare};
+$sth1 = $dbh->prepare(q{INSERT INTO dbd_pg_async217 VALUES (4)}, { pg_async => PG_ASYNC, pg_prepare_now => 1 });
+eval { $sth1->execute; };
+is ($@, q{}, $t);
+is ($dbh->pg_result, 1, "$t - pg_result() returns rows affected");
+is_deeply ($async217_ids->(), [4], "$t - row inserted");
+
+$t=q{pg_prepare_now with AutoCommit off: a failed prepare is reported by execute()};
+$dbh_noerr->{AutoCommit} = 0;
+$sth1 = $dbh_noerr->prepare(q{INSERT INTO dbd_pg_async217_missing VALUES (?)}, { pg_async => PG_ASYNC, pg_prepare_now => 1 });
+$res = $sth1->execute(1);
+is ($res, undef, $t);
+like ($dbh_noerr->errstr, qr{dbd_pg_async217_missing}, "$t - error message mentions the missing table");
+is ($dbh_noerr->{pg_async_status}, 0, "$t - no async query left running");
+$dbh_noerr->rollback;
+$dbh_noerr->{AutoCommit} = 1;
+
+$t=q{pg_prepare_now: failed prepare collected by PG_OLDQUERY_WAIT leaves no statement name behind};
+$sth1 = $dbh_noerr->prepare(q{INSERT INTO dbd_pg_async217_missing VALUES (?)}, { pg_async => PG_ASYNC, pg_prepare_now => 1 });
+$sth2 = $dbh_noerr->prepare(q{SELECT 1}, { pg_async => PG_ASYNC + PG_OLDQUERY_WAIT });
+$sth2->execute;
+$sth2->pg_result;
+is ($sth1->{pg_prepare_name}, undef, $t);
+undef $sth1;
+
+$t=q{Failed async prepare collected by PG_OLDQUERY_WAIT does not leave last_result pointing at a freed result};
+$dbh_noerr->do(q{CREATE TABLE dbd_pg_async217_drop (id INT)});
+$sth1 = $dbh_noerr->prepare(q{INSERT INTO dbd_pg_async217_drop VALUES (?)}, { pg_async => PG_ASYNC });
+$sth1->{pg_switch_prepared} = 2; ## Unprepared first execute, async prepare on the second
+$sth1->execute(1);
+$dbh_noerr->pg_result; ## last_result is now the result of $sth1
+$dbh->do(q{DROP TABLE dbd_pg_async217_drop});
+$sth1->execute(2);
+$sth2 = $dbh_noerr->prepare(q{SELECT 1}, { pg_async => PG_ASYNC + PG_OLDQUERY_WAIT });
+$sth2->execute;
+$sth2->pg_result;
+is ($dbh_noerr->pg_error_field('sqlstate'), undef, $t);
+is ($sth1->pg_result, undef, "$t - pg_result() on the statement reports the failure");
+like ($sth1->errstr, qr{dbd_pg_async217_drop}, "$t - error message mentions the dropped table");
+undef $sth1;
+
+## An execute() still waiting on its async prepare is an old async query
+
+{
+    my $old_switch = $dbh->{pg_switch_prepared};
+    $dbh->{pg_switch_prepared} = 1; ## Prepare on the first execute
+
+    $t=q{Second execute() while the first waits on its async prepare fails without PG_OLDQUERY_*};
+    $sth1 = $dbh_noerr->prepare($insert217, { pg_async => PG_ASYNC });
+    $sth1->{pg_switch_prepared} = 1;
+    $sth1->execute(1);
+    $res = $sth1->execute(2);
+    is ($res, undef, $t);
+    like ($dbh_noerr->errstr, qr{previous async}, "$t - error message");
+    is ($dbh_noerr->pg_result, 1, "$t - first execute still collected");
+    is_deeply ($async217_ids->(), [1], "$t - only first row inserted");
+
+    $t=q{Second execute() while the first waits on its async prepare, with PG_OLDQUERY_WAIT};
+    $sth1 = $dbh->prepare($insert217, { pg_async => PG_ASYNC + PG_OLDQUERY_WAIT });
+    eval {
+        $sth1->execute(1);
+        $sth1->execute(2);
+        $sth1->pg_result;
+    };
+    is ($@, q{}, $t);
+    is_deeply ($async217_ids->(), [1,2], "$t - both rows inserted");
+
+    $t=q{Second execute() while the first waits on its async prepare, with PG_OLDQUERY_CANCEL};
+    $sth1 = $dbh->prepare($insert217, { pg_async => PG_ASYNC + PG_OLDQUERY_CANCEL });
+    eval {
+        $sth1->execute(1);
+        $sth1->execute(2);
+        $sth1->pg_result;
+    };
+    is ($@, q{}, $t);
+    is_deeply ($async217_ids->(), [2], "$t - only the second row inserted");
+
+    $t=q{Values bound again before pg_result() do not change a query waiting on its async prepare};
+    $sth1 = $dbh->prepare(q{INSERT INTO dbd_pg_async217 (id, t) VALUES (?, ?)}, { pg_async => PG_ASYNC });
+    $sth1->bind_param(1, 5);
+    $sth1->bind_param(2, 'short');
+    $sth1->execute;
+    $sth1->bind_param(1, 6);
+    $sth1->bind_param(2, 'x' x 100_000);
+    $dbh->pg_result;
+    is_deeply ($dbh->selectall_arrayref(q{SELECT id, t FROM dbd_pg_async217}), [[5, 'short']], $t);
+    $async217_ids->();
+
+    $t=q{pg_cancel() stops a query waiting on its async prepare};
+    $sth1 = $dbh->prepare($insert217, { pg_async => PG_ASYNC });
+    $sth1->execute(7);
+    $res = $sth1->pg_cancel;
+    ok ($res, $t);
+    is_deeply ($async217_ids->(), [], "$t - no row inserted");
+
+    $t=q{Bytea values bound again before pg_result() do not change a query waiting on its async prepare};
+    $sth1 = $dbh->prepare(q{INSERT INTO dbd_pg_async217 (id, t) VALUES (?, encode(?, 'hex'))}, { pg_async => PG_ASYNC });
+    $sth1->bind_param(1, 8);
+    $sth1->bind_param(2, "a\0b\0c", { pg_type => DBD::Pg::PG_BYTEA });
+    $sth1->execute;
+    $sth1->bind_param(2, 'z' x 1000, { pg_type => DBD::Pg::PG_BYTEA });
+    $dbh->pg_result;
+    is_deeply ($dbh->selectall_arrayref(q{SELECT id, t FROM dbd_pg_async217}), [[8, '6100620063']], $t);
+    $async217_ids->();
+
+    $t=q{pg_cancel() returns false when the prepare of the waiting query failed};
+    $sth1 = $dbh_noerr->prepare(q{INSERT INTO dbd_pg_async217_missing VALUES (?)}, { pg_async => PG_ASYNC });
+    $sth1->{pg_switch_prepared} = 1;
+    $sth1->execute(1);
+    ok (! $sth1->pg_cancel, $t);
+    is ($dbh_noerr->{pg_async_status}, 0, "$t - no async query left running");
+
+    $t=q{pg_prepare_now while a query waits on its async prepare fails without PG_OLDQUERY_*};
+    $sth1 = $dbh_noerr->prepare($insert217, { pg_async => PG_ASYNC });
+    $sth1->{pg_switch_prepared} = 1;
+    $sth1->execute(9);
+    $sth2 = $dbh_noerr->prepare(q{SELECT 1 WHERE 1 = ?}, { pg_prepare_now => 1 });
+    is ($sth2, undef, $t);
+    like ($dbh_noerr->errstr, qr{previous async}, "$t - error message");
+    is ($dbh_noerr->pg_result, 1, "$t - waiting query still runs");
+    is_deeply ($async217_ids->(), [9], "$t - row inserted");
+
+    $t=q{PG_OLDQUERY_CANCEL with AutoCommit off after a failed async prepare leaves a usable transaction};
+    $dbh_noerr->{AutoCommit} = 0;
+    $sth1 = $dbh_noerr->prepare(q{INSERT INTO dbd_pg_async217_missing VALUES (?)}, { pg_async => PG_ASYNC });
+    $sth1->{pg_switch_prepared} = 1;
+    $sth1->execute(1);
+    $sth2 = $dbh_noerr->prepare(q{SELECT 1}, { pg_async => PG_ASYNC + PG_OLDQUERY_CANCEL });
+    $sth2->execute;
+    is ($sth2->pg_result, 1, $t);
+    $dbh_noerr->rollback;
+    $dbh_noerr->{AutoCommit} = 1;
+
+    $t=q{PG_OLDQUERY_CANCEL cancels an async prepare that is blocked};
+    $dbh_noerr->begin_work;
+    $dbh_noerr->do(q{LOCK TABLE dbd_pg_async217 IN ACCESS EXCLUSIVE MODE});
+    $sth1 = $dbh->prepare($insert217, { pg_async => PG_ASYNC });
+    $sth1->execute(10); ## The prepare waits for the lock
+    sleep 0.2;
+    $sth2 = $dbh->prepare(q{SELECT 1}, { pg_async => PG_ASYNC + PG_OLDQUERY_CANCEL });
+    my $cancel_start = time;
+    $SIG{ALRM} = sub { $dbh_noerr->rollback; };
+    alarm 10; ## Release the lock eventually, should the cancel not work
+    eval {
+        $sth2->execute;
+        $sth2->pg_result;
+    };
+    alarm 0;
+    is ($@, q{}, $t);
+    cmp_ok (time - $cancel_start, '<', 5, "$t - without waiting for the lock");
+    $dbh_noerr->rollback if ! $dbh_noerr->{AutoCommit};
+    is ($sth1->{pg_prepare_name}, undef, "$t - cancelled prepare leaves no statement name");
+    is_deeply ($async217_ids->(), [], "$t - no row inserted");
+
+    $t=q{Destroying a statement handle after disconnect, while its query waits on its async prepare, gives no warnings};
+    {
+        my $dbh2 = $dbh->clone({ RaiseError => 0, PrintError => 0 });
+        my $sth4 = $dbh2->prepare($insert217, { pg_async => PG_ASYNC });
+        $sth4->{pg_switch_prepared} = 1;
+        $sth4->execute(11);
+        $dbh2->disconnect;
+        my @warnings;
+        local $SIG{__WARN__} = sub { push @warnings, @_ };
+        $sth4->{PrintError} = 1;
+        undef $sth4;
+        is_deeply (\@warnings, [], $t);
+    }
+
+    $dbh->{pg_switch_prepared} = $old_switch;
+}
+
+## Results auto-retrieved by PG_OLDQUERY_WAIT must not linger after a new execute
+
+$t=q{Statement executed again after its results were auto-retrieved gets its new results};
+$sth1 = $dbh->prepare(q{SELECT 1}, { pg_async => PG_ASYNC + PG_OLDQUERY_WAIT });
+$sth2 = $dbh->prepare(q{SELECT 2}, { pg_async => PG_ASYNC + PG_OLDQUERY_WAIT });
+eval {
+    $sth1->execute;
+    $sth2->execute; ## Auto-retrieves for sth1
+    $sth1->execute; ## Auto-retrieves for sth2
+    $sth1->pg_result;
+    $sth2->pg_result;
+};
+is ($@, q{}, $t);
+is ($dbh->{pg_async_status}, 0, "$t - no async query left running");
+eval { $dbh->do('SELECT 3'); };
+is ($@, q{}, "$t - database handle is usable");
+$sth1->finish;
+$sth2->finish;
 
 $dbh->do(q{DROP TABLE dbd_pg_async217});
 
