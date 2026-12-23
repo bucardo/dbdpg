@@ -619,7 +619,7 @@ static void pg_warn (void * arg, const char * message)
        like DBIc_WARN. There may be a better way of handling all this, and we may want to
        default to always warn() - input welcome.
     */
-    if (!SvROK(SvMAGIC(SvRV(tmp))->mg_obj)) {
+    if (!SvMAGICAL(SvRV(tmp)) || !SvROK(SvMAGIC(SvRV(tmp))->mg_obj)) {
         return;
     }
     else {
